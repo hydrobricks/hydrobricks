@@ -23,6 +23,45 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Volume-area scaling of Bahr et al. (1997), V = c * A^gamma, for valley glaciers
+# (gamma = 1.375), with the commonly used c = 0.034 km^(3 - 2 gamma) for V in km3 and
+# A in km2, i.e. about 0.191 m^(3 - 2 gamma) in SI units.
+BAHR_GAMMA = 1.375
+BAHR_C_KM = 0.034
+
+
+def bahr_mean_ice_thickness(glacier_area_m2: float) -> float:
+    """Mean ice thickness (m) from the Bahr et al. (1997) volume-area scaling.
+
+    Parameters
+    ----------
+    glacier_area_m2
+        Glacier area (m2).
+
+    Returns
+    -------
+    The mean ice thickness V / A (m), 0 for a non-positive area.
+    """
+    if glacier_area_m2 <= 0:
+        return 0.0
+    area_km2 = glacier_area_m2 / 1e6
+    volume_m3 = BAHR_C_KM * area_km2**BAHR_GAMMA * 1e9
+    return volume_m3 / glacier_area_m2
+
+
+def _normalize_elevations(elevations: np.ndarray) -> np.ndarray:
+    """Normalized elevation of Huss et al. (2010): 0 at the top, 1 at the terminus.
+
+    A glacier within a single elevation band has no elevation range: its band gets 0
+    rather than a division by zero (NaN).
+    """
+    elevations = np.asarray(elevations, dtype=float)
+    max_elevation = np.max(elevations)
+    min_elevation = np.min(elevations)
+    if max_elevation == min_elevation:
+        return np.zeros_like(elevations)
+    return (max_elevation - elevations) / (max_elevation - min_elevation)
+
 
 class GlacierEvolutionDeltaH:
     """
@@ -98,6 +137,7 @@ class GlacierEvolutionDeltaH:
         elevation_bands_distance: int = 10,
         smooth_window: int | None = 5,
         nodata: float | None = None,
+        extent: str = "new",
     ) -> pd.DataFrame:
         """
         Compute the normalized ice thickness change between two glacier ice thickness
@@ -122,6 +162,17 @@ class GlacierEvolutionDeltaH:
             the aggregated curve.
         nodata
             Value to treat as nodata in inputs (replaced with np.nan).
+        extent
+            The glacier extent the curve spans, which should match the state the
+            simulation starts from:
+
+            - 'new' (default): the bands still glacierized in the new raster, for a
+              simulation starting from the new state. The bands where the glacier
+              vanished are dropped: their change only measures the ice that was
+              left there, not the full lowering.
+            - 'old': all the bands glacierized in the old raster, for a simulation
+              starting from the old state. The vanished bands are kept, so the
+              curve reaches the old terminus (their change is a lower bound).
 
         Returns
         -------
@@ -129,6 +180,14 @@ class GlacierEvolutionDeltaH:
             The glacier_change_df DataFrame containing the normalized
             ice thickness change data.
         """
+        if extent not in ("new", "old"):
+            raise ConfigurationError(
+                "The extent should be either 'new' or 'old'.",
+                item_name="extent",
+                item_value=extent,
+                reason="Invalid parameter value",
+            )
+
         if not HAS_PYPROJ:
             raise DependencyError(
                 "pyproj is required to compute ice thickness change.",
@@ -156,18 +215,17 @@ class GlacierEvolutionDeltaH:
             resampling="average",
         )
 
-        # Get the ice thickness data
+        # Get the ice thickness data. The nodata cells are flagged first: a negative
+        # nodata value (e.g. -9999) would otherwise be clipped to 0 (ice-free).
         ice_thickness_old = catchment.attributes["ice_thickness_old"]["data"]
-        ice_thickness_old[catchment.dem_data == 0] = 0.0
-        ice_thickness_old[ice_thickness_old < 0] = 0.0
         ice_thickness_new = catchment.attributes["ice_thickness_new"]["data"]
-        ice_thickness_new[catchment.dem_data == 0] = 0.0
-        ice_thickness_new[ice_thickness_new < 0] = 0.0
-
-        # Handle nodata
         if nodata is not None:
             ice_thickness_old[ice_thickness_old == nodata] = np.nan
             ice_thickness_new[ice_thickness_new == nodata] = np.nan
+        ice_thickness_old[catchment.dem_data == 0] = 0.0
+        ice_thickness_old[ice_thickness_old < 0] = 0.0
+        ice_thickness_new[catchment.dem_data == 0] = 0.0
+        ice_thickness_new[ice_thickness_new < 0] = 0.0
 
         # Check shape consistency
         if ice_thickness_old.shape != ice_thickness_new.shape:
@@ -229,10 +287,12 @@ class GlacierEvolutionDeltaH:
             change_df.at[idx, ("glacier_thickness_new", "m")] = mean_thickness_new
             change_df.at[idx, ("glacier_thickness_diff", "m")] = mean_thickness_diff
 
-        # Remove rows where the new thickness is zero (no glacier)
-        change_df = change_df[change_df["glacier_thickness_new", "m"] > 0].reset_index(
-            drop=True
-        )
+        # Keep the bands of the reference glacier extent.
+        if extent == "new":
+            keep = change_df["glacier_thickness_new", "m"] > 0
+        else:
+            keep = change_df["glacier_thickness_old", "m"] > 0
+        change_df = change_df[keep].reset_index(drop=True)
 
         # Smooth the thickness change curve
         ser_dh = -change_df["glacier_thickness_diff", "m"]
@@ -255,12 +315,9 @@ class GlacierEvolutionDeltaH:
         change_df["dh", "-"] = ser_dh
 
         # Normalize the elevation
-        max_elevation_m = np.max(change_df["elevation", "m"].values)
-        min_elevation_m = np.min(change_df["elevation", "m"].values)
-        norm_elevations = (max_elevation_m - change_df["elevation", "m"].values) / (
-            max_elevation_m - min_elevation_m
+        change_df["normalized_elevation", "-"] = _normalize_elevations(
+            change_df["elevation", "m"].values
         )
-        change_df["normalized_elevation", "-"] = norm_elevations
 
         return change_df
 
@@ -398,14 +455,27 @@ class GlacierEvolutionDeltaH:
                 glacier_df.at[idx, ("glacier_thickness", "m")] = mean_thickness
 
         else:
-            # Estimation of the overall ice volume using the Bahr et al. (1997)
-            # formula, to estimate the mean ice thickness.
-            total_area = np.sum(glacier_df[("glacier_area", "m2")])
-            total_volume = np.power(total_area, 1.36)
-            mean_thickness = total_volume / total_area
-            nonzero_mask = glacier_df[("glacier_area", "m2")] != 0
-            glacier_df[("glacier_thickness", "m")] = glacier_df[("glacier_area", "m2")]
-            glacier_df.loc[nonzero_mask, ("glacier_thickness", "m")] = mean_thickness
+            # Estimation of the overall ice volume using the volume-area scaling of
+            # Bahr et al. (1997), to estimate the mean ice thickness.
+            total_area = float(np.sum(glacier_df[("glacier_area", "m2")]))
+            mean_thickness = bahr_mean_ice_thickness(total_area)
+            # The columns are flat tuple labels: .loc[mask, (name, unit)] would create
+            # two new columns 'name' and 'unit' instead of writing this one.
+            nonzero_mask = glacier_df[("glacier_area", "m2")].to_numpy() != 0
+            glacier_df[("glacier_thickness", "m")] = np.where(
+                nonzero_mask, mean_thickness, 0.0
+            )
+
+            if self.pixel_based_approach:
+                # No thickness per pixel: every glacier pixel gets the mean thickness.
+                px_area = catchment.get_dem_pixel_area()
+                self.px_ice_we = np.empty((1, len(glacier_df)), dtype=object)
+                for i_row, area in enumerate(glacier_df[("glacier_area", "m2")]):
+                    n_px = int(round(area / px_area))
+                    thickness = mean_thickness if n_px > 0 else 0.0
+                    self.px_ice_we[0, i_row] = np.full(
+                        n_px, thickness * ICE_WE * 1000, dtype=float
+                    )
 
         self.glacier_df = glacier_df
         self.hydro_units = catchment.hydro_units.hydro_units
@@ -764,11 +834,7 @@ class GlacierEvolutionDeltaH:
 
         # Normalize glacier elevations (Eq. 3)
         # elevations: absolute elevation for each elevation band i
-        max_elevation_m = np.max(self.elev_bands_parts)
-        min_elevation_m = np.min(self.elev_bands_parts)
-        self.norm_elevations_bands = (max_elevation_m - self.elev_bands) / (
-            max_elevation_m - min_elevation_m
-        )
+        self.norm_elevations_bands = _normalize_elevations(self.elev_bands)
 
         # Choose the glacial parametrization (Huss et al., 2010, Fig. 2a)
         glacier_area_km2 = (
@@ -810,7 +876,13 @@ class GlacierEvolutionDeltaH:
         change in glacier mass balance.
         """
         # Apply ∆h-parameterization (Eq. 4)
-        if observed_dh is not None:
+        if len(self.elev_bands) == 1:
+            # A single band has no profile: it takes the whole change (the curve
+            # can be 0 at the top, e.g. for small glaciers, which would make the
+            # scaling factor infinite).
+            self.norm_delta_we_bands = np.ones(1)
+
+        elif observed_dh is not None:
             # Use observed delta-h values
             obs_norm_dh = observed_dh["dh", "-"].values
             obs_norm_elev = observed_dh["normalized_elevation", "-"].values

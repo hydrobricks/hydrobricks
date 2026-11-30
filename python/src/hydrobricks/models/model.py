@@ -496,6 +496,17 @@ class Model(ABC):
         ----------
         action
             The action object. The dates must be sorted.
+
+        Returns
+        -------
+        True once the action is added.
+
+        Raises
+        ------
+        ModelError
+            If the action or the model is not initialized, or if the model rejects
+            the action (e.g. a glacier lookup table that does not match the glacier
+            cover of the hydro units; the reason is in the log).
         """
         if not action.is_initialized:
             raise ModelError(f"The action {action.name} has not been initialized.")
@@ -507,7 +518,15 @@ class Model(ABC):
                 is_initialized=False,
             )
 
-        return self.model.add_action(action.action)
+        # A rejected action would otherwise leave the model running without it
+        # (e.g. a static glacier during a whole calibration).
+        if not self.model.add_action(action.action):
+            raise ModelError(
+                f"The action {action.name} could not be added to the model: its "
+                f"initialization failed (see the logged error for the reason)."
+            )
+
+        return True
 
     def get_action_count(self) -> int:
         """

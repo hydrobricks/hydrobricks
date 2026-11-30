@@ -45,7 +45,8 @@ bool ActionGlacierEvolutionAreaScaling::Init() {
             if (!unit->ChangeLandCoverAreaFraction(_landCoverName, fraction)) {
                 return false;
             }
-        } else if (!NearlyEqual(areaInModel, areaRef, PRECISION)) {
+        } else if (!NearlyEqual(areaInModel, areaRef, std::max(PRECISION, 1e-6 * unit->GetArea()))) {
+            // Relative tolerance: absorbs a rounded fraction, still catches a missing pixel.
             LogError(
                 "The glacier area fraction in hydro unit {} does not match the lookup table "
                 "initial area ({} vs {}).",

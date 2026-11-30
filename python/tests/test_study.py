@@ -231,6 +231,52 @@ def test_study_validate_checks_each_job(tmp_path):
     assert "unknown key 'parameters_typo'" in message
 
 
+def test_study_snow_to_ice_methods(tmp_path):
+    """Every snow-to-ice method can be selected per job: the two continuous
+    processes through the model options, the yearly transfer as an action."""
+    config = demo_study(tmp_path)
+    config["variants"]["snow_to_ice"] = {
+        "none": {},
+        "constant": {
+            "model": {
+                "options": {"snow_ice_transformation": "transform:snow_ice_constant"}
+            }
+        },
+        "swat": {
+            "model": {"options": {"snow_ice_transformation": "transform:snow_ice_swat"}}
+        },
+        "yearly": {"actions": {"snow_to_ice": {"update_month": "October"}}},
+    }
+    config["matrix"] = {
+        "catchment": ["appenzell"],
+        "snow_to_ice": ["none", "constant", "swat", "yearly"],
+    }
+    study = hb.load_study(config, base_dir=TEST_FILES_DIR)
+    study.validate()
+
+    options = {
+        job.values["snow_to_ice"]: job.config["model"]["options"] for job in study.jobs
+    }
+    assert "snow_ice_transformation" not in options["none"]
+    assert options["constant"]["snow_ice_transformation"] == (
+        "transform:snow_ice_constant"
+    )
+    assert options["swat"]["snow_ice_transformation"] == "transform:snow_ice_swat"
+    yearly = study.job("appenzell__yearly")
+    assert yearly.config["actions"] == {"snow_to_ice": {"update_month": "October"}}
+
+    # A wrong action setting is reported for the job that carries it.
+    config["variants"]["snow_to_ice"]["yearly"]["actions"]["snow_to_ice"] = {
+        "update_day": 0
+    }
+    study = hb.load_study(config, base_dir=TEST_FILES_DIR)
+    with pytest.raises(hb.ConfigurationError) as excinfo:
+        study.validate()
+    assert "job 'appenzell__yearly': actions.snow_to_ice.update_day" in str(
+        excinfo.value
+    )
+
+
 def test_load_study_requires_calibration(tmp_path):
     config = demo_study(tmp_path)
     del config["base"]["calibration"]

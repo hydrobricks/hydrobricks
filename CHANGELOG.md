@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Socont option `interflow`: a faster outflow of the slow reservoir above a storage threshold, `k_inter * (S - inter_thr)`, to the outlet. Default off.
 - Socont options `snow_water_retention_process` (e.g. `outflow:snow_holding`, `cwh`), `snow_refreezing_process` (e.g. `refreeze:degree_day`, `cfr`) and `rain_to_snowpack`: liquid water held and refrozen in the snowpack. Default off.
 - Socont option `routing`: `routing:hbv` routes every flow of each hydro unit to the outlet through the HBV triangular unit hydrograph (`maxbas`). Default off.
+- Project and study files: `actions.snow_to_ice` attaches the yearly snow-to-ice transformation (`ActionGlacierSnowToIceTransformation`), which moves the snow left on the glacier into the ice at the end of the accumulation season: `land_cover` (a glacier cover or a list of them, default `glacier`), `update_month` (default `September`) and `update_day` (default 30); `snow_to_ice: true` takes the defaults. It needs a finite ice storage. The continuous transformations remain selected with the `snow_ice_transformation` model option.
 - `compute_ice_thickness_change(extent=...)`: the glacier extent the observed delta-h curve spans. `'new'` (default, as before) keeps the bands still glacierized in the new raster, for a simulation starting from the new state; `'old'` also keeps the bands where the glacier vanished, for a simulation starting from the old state.
 
 ### Fixed
@@ -27,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `compute_ice_thickness_change(nodata=...)` had no effect for a negative nodata value (e.g. -9999): the cells were clipped to 0 (ice-free) before being flagged as nodata.
 - Delta-h of a glacier within a single elevation band: the normalized elevation divided by zero (NaN), and the small-glacier curve, 0 at the top, made the scaling factor infinite. The single band now takes the whole change.
 - The glacier evolution actions compare the initial glacier area of the lookup table with the glacier cover with a tolerance relative to the unit area (1e-6) instead of 1e-8 m², so that a rounded fraction is accepted.
+- `ActionGlacierSnowToIceTransformation.get_month()` and `get_day()` always failed (`AttributeError`): the C++ action did not expose its date. Both are now bound.
 
 
 ## 0.9.6 - 2026-11-12

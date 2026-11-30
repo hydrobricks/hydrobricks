@@ -48,6 +48,24 @@ class ActionGlacierSnowToIceTransformation : public Action {
     }
 
     /**
+     * Get the month of the year the action is applied (every year).
+     *
+     * @return month (1-12).
+     */
+    int GetMonth() const {
+        return _month;
+    }
+
+    /**
+     * Get the day of the month the action is applied (every year).
+     *
+     * @return day of the month (1-31).
+     */
+    int GetDay() const {
+        return _day;
+    }
+
+    /**
      * Get the hydro unit IDs associated with the action.
      *
      * @return vector of hydro unit IDs.
@@ -57,6 +75,8 @@ class ActionGlacierSnowToIceTransformation : public Action {
     }
 
   protected:
+    int _month;
+    int _day;
     string _landCoverName;
     vecInt _hydroUnitIds;
 };

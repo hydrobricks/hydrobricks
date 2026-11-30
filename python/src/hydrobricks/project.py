@@ -191,6 +191,27 @@ the preprocessing examples), through the optional ``actions`` section::
         land_cover: glacier        # default: 'glacier'
         update_month: October      # default: 'October'
 
+The snow left on a glacier can be turned into ice in two ways. Continuously,
+by a process of the glacier snowpack (the ``snow_ice_transformation`` model
+option: ``transform:snow_ice_constant`` or ``transform:snow_ice_swat``, with
+their parameters in the parameter set), or once a year, at the end of the
+accumulation season, by the ``snow_to_ice`` action, which moves the whole
+remaining snowpack into the ice::
+
+    model:
+      name: socont
+      options:
+        glacier_infinite_storage: false
+        snow_ice_transformation: transform:snow_ice_swat   # continuous
+
+    actions:
+      snow_to_ice:                 # yearly ('snow_to_ice: true' for the defaults)
+        land_cover: glacier        # or a list; default: 'glacier'
+        update_month: September    # default: 'September'
+        update_day: 30             # default: 30
+
+The action needs a finite ice storage (``glacier_infinite_storage: false``).
+
 The model can also be a custom structure declared as data (see
 :class:`~hydrobricks.models.custom.CustomModel`): use
 ``model: {structure: my_structure.yaml}`` instead of a pre-built ``name``.
@@ -2194,7 +2215,7 @@ def _validate_actions(config: dict, base: Path, errors: list[str]) -> dict:
             "{glacier_evolution: {method: delta_h, lookup_tables: <dir>}}."
         )
         return {}
-    _check_keys(section, {"glacier_evolution"}, "actions", errors)
+    _check_keys(section, {"glacier_evolution", "snow_to_ice"}, "actions", errors)
 
     out: dict[str, Any] = {}
     glacier_evolution = section.get("glacier_evolution")
@@ -2202,6 +2223,9 @@ def _validate_actions(config: dict, base: Path, errors: list[str]) -> dict:
         out["glacier_evolution"] = _validate_glacier_evolution(
             glacier_evolution, base, errors
         )
+    snow_to_ice = section.get("snow_to_ice")
+    if snow_to_ice is not None and snow_to_ice is not False:
+        out["snow_to_ice"] = _validate_snow_to_ice(snow_to_ice, errors)
     return out
 
 
@@ -2264,24 +2288,78 @@ def _validate_glacier_evolution(spec: Any, base: Path, errors: list[str]) -> dic
     if land_cover is not None:
         out["land_cover"] = land_cover
 
-    month = spec.get("update_month")
+    month = _get_month(spec, "update_month", where, errors)
     if month is not None:
-        if isinstance(month, bool) or not isinstance(month, (str, int)):
-            errors.append(
-                f"{where}.update_month: expected a month name or number (1-12), "
-                f"got {month!r}."
-            )
-        elif isinstance(month, int) and not 1 <= month <= 12:
-            errors.append(
-                f"{where}.update_month: expected a number in 1-12, got {month}."
-            )
-        elif isinstance(month, str) and month.capitalize() not in _MONTH_NAMES:
-            errors.append(
-                f"{where}.update_month: unknown month '{month}'; expected an "
-                "English month name or a number in 1-12."
-            )
+        out["update_month"] = month
+
+    return out
+
+
+def _get_month(spec: dict, key: str, where: str, errors: list[str]) -> str | int | None:
+    """A month given by its English name or its number (1-12)."""
+    month = spec.get(key)
+    if month is None:
+        return None
+    if isinstance(month, bool) or not isinstance(month, (str, int)):
+        errors.append(
+            f"{where}.{key}: expected a month name or number (1-12), got {month!r}."
+        )
+    elif isinstance(month, int) and not 1 <= month <= 12:
+        errors.append(f"{where}.{key}: expected a number in 1-12, got {month}.")
+    elif isinstance(month, str) and month.capitalize() not in _MONTH_NAMES:
+        errors.append(
+            f"{where}.{key}: unknown month '{month}'; expected an English month "
+            "name or a number in 1-12."
+        )
+    else:
+        return month
+    return None
+
+
+def _validate_snow_to_ice(spec: Any, errors: list[str]) -> dict:
+    """Validate 'actions.snow_to_ice' (the yearly snow-to-ice transformation)."""
+    where = "actions.snow_to_ice"
+    out: dict[str, Any] = {
+        "land_cover": ["glacier"],
+        "update_month": "September",
+        "update_day": 30,
+    }
+    if spec is True or spec == {}:
+        return out  # the defaults
+    if not isinstance(spec, dict):
+        errors.append(
+            f"{where}: expected a mapping (land_cover, update_month, update_day) "
+            "or 'true' for the defaults."
+        )
+        return out
+    _check_keys(spec, set(out), where, errors)
+
+    land_cover = spec.get("land_cover")
+    if land_cover is not None:
+        if isinstance(land_cover, str):
+            out["land_cover"] = [land_cover]
+        elif (
+            isinstance(land_cover, list)
+            and land_cover
+            and all(isinstance(name, str) for name in land_cover)
+        ):
+            out["land_cover"] = list(land_cover)
         else:
-            out["update_month"] = month
+            errors.append(
+                f"{where}.land_cover: expected a glacier land cover name or a list "
+                f"of them, got {land_cover!r}."
+            )
+
+    month = _get_month(spec, "update_month", where, errors)
+    if month is not None:
+        out["update_month"] = month
+
+    day = spec.get("update_day")
+    if day is not None:
+        if isinstance(day, bool) or not isinstance(day, int) or not 1 <= day <= 31:
+            errors.append(f"{where}.update_day: expected a day in 1-31, got {day!r}.")
+        else:
+            out["update_day"] = day
 
     return out
 
@@ -3083,29 +3161,78 @@ def _build_actions(cfg_actions: dict, model: Model, errors: list[str]) -> list:
     """
     actions: list = []
     glacier_evolution = (cfg_actions or {}).get("glacier_evolution")
-    if glacier_evolution is None:
-        return actions
+    if glacier_evolution is not None:
+        action = _build_glacier_evolution(glacier_evolution, model, errors)
+        if action is not None:
+            actions.append(action)
 
+    snow_to_ice = (cfg_actions or {}).get("snow_to_ice")
+    if snow_to_ice is not None:
+        actions.extend(_build_snow_to_ice(snow_to_ice, model, errors))
+
+    return actions
+
+
+def _build_snow_to_ice(spec: dict, model: Model, errors: list[str]) -> list:
+    """Build one yearly snow-to-ice transformation action per glacier cover."""
+    where = "actions.snow_to_ice"
+    if model.options.get("glacier_infinite_storage"):
+        errors.append(
+            f"{where}: the snow is added to the glacier ice, which an infinite ice "
+            "storage cannot hold; set model.options.glacier_infinite_storage to "
+            "false."
+        )
+        return []
+
+    glaciers = [
+        name
+        for name, kind in zip(model.land_cover_names, model.land_cover_types)
+        if kind == "glacier"
+    ]
+    unknown = [name for name in spec["land_cover"] if name not in glaciers]
+    if unknown:
+        declared = ", ".join(glaciers) if glaciers else "none"
+        errors.append(
+            f"{where}.land_cover: {', '.join(unknown)} is not a glacier land cover "
+            f"of the model (glacier covers: {declared})."
+        )
+        return []
+
+    import hydrobricks.actions as hb_actions
+
+    return [
+        hb_actions.ActionGlacierSnowToIceTransformation(
+            update_month=spec["update_month"],
+            update_day=spec["update_day"],
+            land_cover=land_cover,
+        )
+        for land_cover in spec["land_cover"]
+    ]
+
+
+def _build_glacier_evolution(spec: dict, model: Model, errors: list[str]):
+    """Build the glacier evolution action (a precomputed lookup table)."""
+    glacier_evolution = spec
     if not any(kind == "glacier" for kind in model.land_cover_types):
         errors.append(
             "actions.glacier_evolution: the model declares no glacier land "
             "cover; add one (model.options.land_cover_types) or drop the action."
         )
-        return actions
+        return None
     if model.options.get("glacier_infinite_storage"):
         errors.append(
             "actions.glacier_evolution: the glacier evolution tracks the ice "
             "volume, which an infinite ice storage cannot hold; set "
             "model.options.glacier_infinite_storage to false."
         )
-        return actions
+        return None
     if glacier_evolution["land_cover"] not in model.land_cover_names:
         errors.append(
             f"actions.glacier_evolution.land_cover: unknown land cover "
             f"'{glacier_evolution['land_cover']}'; the model declares "
             f"{', '.join(model.land_cover_names)}."
         )
-        return actions
+        return None
 
     import hydrobricks.actions as hb_actions
 
@@ -3120,6 +3247,4 @@ def _build_actions(cfg_actions: dict, model: Model, errors: list[str]) -> list:
         filename_volume=glacier_evolution["filename_volume"],
         update_month=glacier_evolution["update_month"],
     )
-    actions.append(action)
-
-    return actions
+    return action

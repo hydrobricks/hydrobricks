@@ -1274,6 +1274,134 @@ def test_glacier_evolution_needs_a_finite_ice_storage(tmp_path):
     assert "glacier_infinite_storage" in str(excinfo.value)
 
 
+def snow_to_ice_config(tmp_path, **options):
+    """A Gletsch project with a finite glacier ice storage."""
+    config = glacier_config(
+        tmp_path,
+        ["ground", "glacier"],
+        ["ground", "glacier"],
+        glacier={"outline": "glaciers/sgi_2016.shp"},
+    )
+    config["model"]["options"]["glacier_infinite_storage"] = False
+    config["model"]["options"].update(options)
+    return config
+
+
+@needs_catchment_packages
+@pytest.mark.parametrize(
+    "spec, expected",
+    [
+        (True, ("glacier", 9, 30)),
+        ({"update_month": "October", "update_day": 1}, ("glacier", 10, 1)),
+        ({"land_cover": ["glacier"], "update_month": 8}, ("glacier", 8, 30)),
+    ],
+)
+def test_snow_to_ice_action(tmp_path, spec, expected):
+    """The yearly snow-to-ice transformation is attached from the 'actions' section."""
+    config = snow_to_ice_config(tmp_path)
+    config["actions"] = {"snow_to_ice": spec}
+    project = hb.load_project(config, base_dir=GLETSCH_DIR)
+
+    assert project.model.get_action_count() == 1
+    action = project.actions[0]
+    assert isinstance(action, hb.actions.ActionGlacierSnowToIceTransformation)
+    land_cover, month, day = expected
+    assert action.get_land_cover_name() == land_cover
+    assert action.get_month() == month
+    assert action.get_day() == day
+    discharge = project.run()
+    assert np.all(discharge.to_numpy() >= 0)
+
+
+@needs_catchment_packages
+def test_snow_to_ice_action_with_glacier_evolution(tmp_path):
+    """Both glacier actions can be declared together."""
+    plain = snow_to_ice_config(tmp_path)
+    project = hb.load_project(plain, base_dir=GLETSCH_DIR, setup=False)
+    hydro_units = project.hydro_units.hydro_units
+    unit_ids = project.hydro_units.get_ids().to_numpy().squeeze()
+    fractions = cover_fractions(project, "glacier")
+    areas = hydro_units["area"].to_numpy().squeeze() * fractions
+    glacierized = fractions > 0
+    write_lookup_tables(tmp_path / "glacier", unit_ids[glacierized], areas[glacierized])
+
+    config = glacier_evolution_config(tmp_path, tmp_path / "glacier")
+    config["actions"]["snow_to_ice"] = True
+    project = hb.load_project(config, base_dir=GLETSCH_DIR)
+    assert project.model.get_action_count() == 2
+    discharge = project.run()
+    assert np.all(discharge.to_numpy() >= 0)
+
+
+@needs_catchment_packages
+@pytest.mark.parametrize(
+    "process, parameters",
+    [
+        ("transform:snow_ice_constant", {"snow_ice_rate": 0.5}),
+        ("transform:snow_ice_swat", {"snow_ice_basal_acc_coeff": 0.002}),
+    ],
+)
+def test_snow_ice_transformation_process(tmp_path, process, parameters):
+    """The continuous snow-to-ice processes are selected through the model options."""
+    config = snow_to_ice_config(tmp_path, snow_ice_transformation=process)
+    config["parameters"].update(parameters)
+    project = hb.load_project(config, base_dir=GLETSCH_DIR)
+
+    assert project.model.options["snow_ice_transformation"] == process
+    for name, value in parameters.items():
+        assert project.parameters.get(name) == value
+    discharge = project.run()
+    assert np.all(discharge.to_numpy() >= 0)
+
+
+@needs_catchment_packages
+def test_snow_to_ice_needs_a_finite_ice_storage(tmp_path):
+    """The snow cannot be added to an infinite ice storage."""
+    config = snow_to_ice_config(tmp_path, glacier_infinite_storage=True)
+    config["actions"] = {"snow_to_ice": True}
+    with pytest.raises(hb.ConfigurationError) as excinfo:
+        hb.load_project(config, base_dir=GLETSCH_DIR)
+    assert "actions.snow_to_ice" in str(excinfo.value)
+    assert "glacier_infinite_storage" in str(excinfo.value)
+
+
+@needs_catchment_packages
+def test_snow_to_ice_unknown_land_cover(tmp_path):
+    """A land cover that is not a glacier of the model is reported."""
+    config = snow_to_ice_config(tmp_path)
+    config["actions"] = {"snow_to_ice": {"land_cover": ["glacier", "ground"]}}
+    with pytest.raises(hb.ConfigurationError) as excinfo:
+        hb.load_project(config, base_dir=GLETSCH_DIR)
+    message = str(excinfo.value)
+    assert "actions.snow_to_ice.land_cover: ground is not a glacier" in message
+    assert "glacier covers: glacier" in message
+
+
+def test_snow_to_ice_validation_errors(tmp_path):
+    """Wrong keys, months, days and land covers are all reported."""
+    config = minimal_config(tmp_path)
+    config["actions"] = {
+        "snow_to_ice": {
+            "update_month": "Septembre",
+            "update_day": 32,
+            "land_cover": 3,
+            "date": "09-30",
+        }
+    }
+    with pytest.raises(hb.ConfigurationError) as excinfo:
+        hb.load_project(config, base_dir=SITTER_DIR)
+    message = str(excinfo.value)
+    assert "actions.snow_to_ice: unknown key 'date'" in message
+    assert "actions.snow_to_ice.update_month: unknown month 'Septembre'" in message
+    assert "actions.snow_to_ice.update_day: expected a day in 1-31" in message
+    assert "actions.snow_to_ice.land_cover: expected a glacier land cover" in message
+
+    config["actions"] = {"snow_to_ice": "yes"}
+    with pytest.raises(hb.ConfigurationError) as excinfo:
+        hb.load_project(config, base_dir=SITTER_DIR)
+    assert "actions.snow_to_ice: expected a mapping" in str(excinfo.value)
+
+
 # ---------------------------------------------------------------------------
 # forcing.spatialized: series already resolved in space
 # ---------------------------------------------------------------------------

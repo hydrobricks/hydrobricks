@@ -803,6 +803,27 @@ def test_regrid_cache_day_of_year_roundtrip(tmp_path):
     assert np.allclose(ts_in.data[0], matrix[:365, :])
 
 
+def test_regrid_cache_day_of_year_after_spatialized_forcing(tmp_path):
+    """A day-of-year cache loads over a time held as a DatetimeIndex.
+
+    Spatialized (CSV) forcing sets the time as a DatetimeIndex, which has no
+    '.dt' accessor; the cached potential radiation loaded after it failed.
+    """
+    from hydrobricks.time_series import TimeSeries2D
+
+    doy = np.arange(1, 367)
+    matrix = np.arange(366 * 2, dtype=float).reshape(366, 2)
+    ts_out = TimeSeries2D()
+    ts_out.data.append(matrix)
+    cache_path = tmp_path / "forcing_regrid_test.csv"
+    ts_out._save_regrid_cache(cache_path, "day_of_year", doy, np.array([1, 2]))
+
+    ts_in = TimeSeries2D()
+    ts_in.time = pd.date_range("2001-01-01", "2001-12-31")
+    assert ts_in._load_regrid_cache(cache_path)
+    assert np.allclose(ts_in.data[0], matrix[:365, :])
+
+
 def test_regrid_from_netcdf_with_data_gradient():
     if not has_gridded_data_packages():
         return

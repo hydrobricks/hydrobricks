@@ -264,7 +264,11 @@ class Study:
         metrics = self.evaluation.get("metrics") or [
             calibration.get("objective") or "kge_np"
         ]
-        transforms = self.evaluation.get("transforms") or [calibration.get("transform")]
+        transforms = self.evaluation.get("transforms")
+        if not transforms:
+            transforms = calibration.get("transform")
+            if not isinstance(transforms, list):  # one, or several combined
+                transforms = [transforms]
 
         from hydrobricks.periods import evaluate_periods
 
@@ -547,7 +551,8 @@ def _uncalibrated_record(project: Any, calibration: dict) -> dict:
         "algorithm": None,
         "repetitions": 0,
         "model_runs": 1,
-        "score": float(table.loc["calibration"].iloc[0]),
+        # The mean over the transforms when several are combined.
+        "score": float(table.loc["calibration"].mean()),
         "parameters": {name: project.parameters.get(name) for name in names},
     }
 

@@ -442,7 +442,9 @@ class Project:
             Discharge transformation applied within the objective — anything
             :meth:`DischargeTransform.from_spec
             <hydrobricks.evaluation.transforms.DischargeTransform.from_spec>`
-            accepts (e.g. ``'power(0.2)'``). Default: the file value, or none.
+            accepts (e.g. ``'power(0.2)'``), or a list of them (the objective is
+            then the mean of the metric over the transforms). Default: the file
+            value, or none.
         parameters
             Names of the parameters to calibrate (model parameters or
             data_parameters). Required here or in the file.
@@ -1996,11 +1998,18 @@ def _validate_calibration(config: dict, errors: list[str]) -> dict | None:
     if out["transform"] is not None:
         from hydrobricks.evaluation.transforms import DischargeTransform
 
-        try:
-            DischargeTransform.from_spec(out["transform"])
-        except (HydroBricksError, ValueError, TypeError) as err:
-            message = err.args[0] if getattr(err, "args", None) else str(err)
-            errors.append(f"calibration.transform: {message}")
+        # A list: the objective is the mean of the metric over the transforms.
+        specs = out["transform"]
+        if not isinstance(specs, list):
+            specs = [specs]
+        elif not specs:
+            errors.append("calibration.transform: the list of transforms is empty.")
+        for spec in specs:
+            try:
+                DischargeTransform.from_spec(spec)
+            except (HydroBricksError, ValueError, TypeError) as err:
+                message = err.args[0] if getattr(err, "args", None) else str(err)
+                errors.append(f"calibration.transform: {message}")
     params = out["parameters"]
     if params is not None and (
         not isinstance(params, list) or not all(isinstance(p, str) for p in params)

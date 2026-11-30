@@ -1181,9 +1181,21 @@ class GlacierEvolutionDeltaH:
                     reason="Value not compatible with hydro units",
                 )
 
-            # Discretize the DEM into elevation bands at the given distance
+            # Discretize the DEM into elevation bands at the given distance, aligned
+            # on the hydro unit bands so that no band straddles two units.
             min_elevation = hydro_units["elevation"].min().values[0] - hu_steps / 2
             max_elevation = hydro_units["elevation"].max().values[0] + hu_steps / 2
+
+            # The hydro units may not span the whole DEM: a band merged into its
+            # neighbour (min_unit_area) leaves no unit with its elevation. Extend the
+            # range, on the same grid, so that every cell falls into a band.
+            dist = elevation_bands_distance
+            dem_min = float(np.nanmin(catchment.dem_data))
+            dem_max = float(np.nanmax(catchment.dem_data))
+            if dem_min < min_elevation:
+                min_elevation -= np.ceil((min_elevation - dem_min) / dist) * dist
+            if dem_max >= max_elevation:
+                max_elevation += (np.floor((dem_max - max_elevation) / dist) + 1) * dist
 
         else:
             dist = elevation_bands_distance

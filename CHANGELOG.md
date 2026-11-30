@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `routing:hbv` and `routing:delay` were wrong on catchments with several hydro units: their schedule booked the area-weighted outlet flux as the water delivered, so the routed flow was not a convolution of the inflow (peaks shifted and overshooting, up to 1.7 mm/d on a test catchment). Results of models routed with `maxbas > 1` on several units change. `routing:hbv` also reads its inflow as rates, making it exact with `euler_explicit` too (Heun and RK4 remain inexact for both routings).
+- `melt:degree_day_aspect` rejected hydro units of the `FLAT` aspect class ("Invalid aspect: FLAT"), which the discretization creates whenever a catchment has flat cells, and the intercardinal classes of `aspect_classes=8`. `FLAT` units now melt with the east-west factor, `NE`/`NW` with the mean of the north and east-west factors, and `SE`/`SW` with the mean of the south and east-west factors. Aspect class names are matched case-insensitively.
+- Glacier delta-h preprocessing (`compute_initial_ice_thickness`, `compute_ice_thickness_change`) dropped the glacier cells above (or below) the elevation of the remaining hydro units when `min_unit_area` had merged the top (or bottom) elevation band into its neighbour. The lookup table then missed part of the glacier area, and the model failed to initialize the delta-h action ("The glacier area fraction in hydro unit ... does not match the lookup table initial area"). The 10 m bands now always cover the whole DEM.
 
 
 ## 0.9.6 - 2026-11-12

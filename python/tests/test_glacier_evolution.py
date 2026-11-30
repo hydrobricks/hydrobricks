@@ -449,6 +449,63 @@ def test_initialize_glacier_cover_from_extent_matches_delta_h():
     assert np.allclose(reference_fractions, simple_fractions)
 
 
+def test_initial_ice_thickness_covers_merged_elevation_bands():
+    """With min_unit_area, the top elevation band can be merged into the band below,
+    leaving no hydro unit with its elevation. The glacier cells of that band must
+    still be counted, else the lookup table misses area that the glacier cover
+    holds ("glacier area fraction ... does not match the lookup table")."""
+    if not hb.HAS_RASTERIO:
+        return
+
+    def build():
+        catchment = hb.Catchment(
+            CATCHMENT_OUTLINE,
+            land_cover_types=["ground", "glacier"],
+            land_cover_names=["ground", "glacier"],
+        )
+        catchment.extract_dem(CATCHMENT_DEM)
+        catchment.discretize_by(
+            criteria=["elevation", "aspect"],
+            elevation_method="equal_intervals",
+            elevation_distance=100,
+            min_unit_area=5e5,
+        )
+        return catchment
+
+    reference = build()
+    hb.preprocessing.initialize_glacier_cover_from_extent(
+        reference, ice_thickness=GLACIER_ICE_THICKNESS
+    )
+    reference_fractions = reference.hydro_units.hydro_units[
+        ("fraction-glacier", "fraction")
+    ].to_numpy()
+
+    catchment = build()
+    # The merge removed the top band(s) from the hydro unit elevations.
+    elevations = catchment.hydro_units.hydro_units["elevation"].to_numpy()
+    assert elevations.max() + 50 < np.nanmax(catchment.dem_data)
+
+    glacier_df = (
+        hb.preprocessing.GlacierEvolutionDeltaH().compute_initial_ice_thickness(
+            catchment, ice_thickness=GLACIER_ICE_THICKNESS
+        )
+    )
+    fractions = catchment.hydro_units.hydro_units[
+        ("fraction-glacier", "fraction")
+    ].to_numpy()
+
+    _, mask = hb.preprocessing.glacier_cover.extract_ice_thickness_and_mask(
+        catchment, GLACIER_ICE_THICKNESS
+    )
+    full_area = (
+        np.count_nonzero((mask > 0) & (catchment.map_unit_ids > 0))
+        * catchment.get_dem_pixel_area()
+    )
+
+    assert glacier_df[("glacier_area", "m2")].sum() == pytest.approx(full_area)
+    assert np.allclose(fractions, reference_fractions)
+
+
 def test_initialize_glacier_cover_from_extent_from_shapefile():
     if not hb.HAS_RASTERIO:
         return

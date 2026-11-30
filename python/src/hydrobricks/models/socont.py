@@ -13,6 +13,8 @@ logger = logging.getLogger(__name__)
 SOIL_ET_PROCESSES = ("et:socont", "et:hbv", "et:power_law", "et:exponential")
 SOIL_INFILTRATION_PROCESSES = ("infiltration:socont", "infiltration:hbv")
 SOIL_PERCOLATION_PROCESSES = ("percolation:constant", "percolation:power_law")
+SLOW_OUTFLOW_PROCESSES = ("outflow:linear", "outflow:power_law")
+ROUTING_PROCESSES = ("routing:hbv",)
 #: Options pinned by each preset. 'original' is the published model (Schaefli et
 #: al., 2005), whatever the defaults become; 'hydrobricks' keeps the defaults.
 PRESETS = {
@@ -95,6 +97,10 @@ class Socont(Model):
         'percolation:constant' (default, ``percol`` [mm/d] whatever the wetness) or
         'percolation:power_law' (``percol_max * (S/A)^percol_exp``, the recharge
         following the wetness of the first layer).
+    slow_outflow : str
+        Outflow of the slow reservoir: 'outflow:linear' (default, k_slow * S) or
+        'outflow:power_law' (k_slow * S * (S/A)^(slow_exp - 1), a non-linear
+        reservoir draining ever more slowly as the soil dries).
     surface_runoff : str
         Quick-flow method: 'socont_runoff' (default, kinematic-wave overland flow)
         or 'linear_storage'.
@@ -120,6 +126,22 @@ class Socont(Model):
     snow_sublimation_process : str or None
         Optional snow sublimation process removing snow directly to the atmosphere
         (default: None). One of 'sublimation:constant' or 'sublimation:pet'.
+    snow_water_retention_process : str or None
+        Optional liquid water holding in the snowpack (default: None), e.g.
+        'outflow:snow_holding' (the HBV water holding capacity ``cwh``).
+    snow_refreezing_process : str or None
+        Optional refreezing of the retained liquid water (default: None), e.g.
+        'refreeze:degree_day' (``cfr``). Needs a water retention process.
+    rain_to_snowpack : bool
+        Whether the rain on a snowpack enters it (and is retained as liquid water)
+        rather than passing through (default: False). Needs a water retention
+        process.
+    interflow : bool
+        Whether the slow reservoir also drains faster above a storage threshold
+        (default: False): ``k_inter * (S - inter_thr)`` to the outlet.
+    routing : str or None
+        Optional routing of each unit's outflow (default: None): 'routing:hbv'
+        (the HBV triangular unit hydrograph of base ``maxbas`` days).
     glacier_infinite_storage : bool
         Treat the glacier ice as an infinite storage (default: True).
     glacier_module : str
@@ -137,11 +159,17 @@ class Socont(Model):
         self.options["soil_et_process"] = "et:hbv"
         self.options["infiltration_process"] = "infiltration:socont"
         self.options["percolation_process"] = "percolation:constant"
+        self.options["slow_outflow"] = "outflow:linear"
         self.options["snow_melt_process"] = "melt:degree_day"
         self.options["snow_rain_process"] = None
         self.options["snow_ice_transformation"] = None
         self.options["snow_redistribution"] = None
         self.options["snow_sublimation_process"] = None
+        self.options["snow_water_retention_process"] = None
+        self.options["snow_refreezing_process"] = None
+        self.options["rain_to_snowpack"] = False
+        self.options["interflow"] = False
+        self.options["routing"] = None
         self.options["glacier_infinite_storage"] = True
         self.options["glacier_module"] = "gsm"
         self.options["preset"] = "hydrobricks"
@@ -264,6 +292,16 @@ class Socont(Model):
             # Its exponent shares the HBV alias 'beta' with the quick flow.
             self.structure[soil_cover_name]["alias_suffix"] = "_soil"
 
+        slow_outflow = self.options["slow_outflow"]
+        if slow_outflow not in SLOW_OUTFLOW_PROCESSES:
+            raise ConfigurationError(
+                f"Unknown slow outflow process: '{slow_outflow}'. "
+                f"Expected one of {', '.join(SLOW_OUTFLOW_PROCESSES)}.",
+                item_name="slow_outflow",
+                item_value=slow_outflow,
+                reason="Unknown process type",
+            )
+
         # Add other bricks
         self.structure["slow_reservoir"] = {
             "attach_to": "hydro_unit",
@@ -271,10 +309,19 @@ class Socont(Model):
             "parameters": {"capacity": 200},
             "processes": {
                 "et": {"kind": soil_et},
-                "outflow": {"kind": "outflow:linear", "target": "outlet"},
+                "outflow": {"kind": slow_outflow, "target": "outlet"},
                 "overflow": {"kind": "overflow", "target": "outlet"},
             },
         }
+
+        if self.options["interflow"]:
+            # A faster outflow of the slow reservoir above a storage threshold (the
+            # HBV upper zone / PREVAH interflow): the wet soil drains quickly, the
+            # dry one only through the slow outflow.
+            self.structure["slow_reservoir"]["processes"]["interflow"] = {
+                "kind": "outflow:linear_threshold",
+                "target": "outlet",
+            }
 
         if self.options["soil_storage_nb"] == 2:
             logger.debug("Using 2 soil storages.")
@@ -320,6 +367,32 @@ class Socont(Model):
             "processes": {"runoff": {"kind": surface_runoff_kind, "target": "outlet"}},
         }
 
+        routing = self.options["routing"]
+        if routing is not None:
+            if routing not in ROUTING_PROCESSES:
+                raise ConfigurationError(
+                    f"Unknown routing process: '{routing}'. "
+                    f"Expected one of {', '.join(ROUTING_PROCESSES)}.",
+                    item_name="routing",
+                    item_value=routing,
+                    reason="Unknown process type",
+                )
+            # Every flow of the unit to the outlet goes through a routing store,
+            # declared last (the fluxes flow toward the later bricks).
+            # (Only the unit bricks: the catchment-level glacier reservoirs keep
+            # draining to the outlet.)
+            for brick in self.structure.values():
+                if brick.get("attach_to") != "hydro_unit":
+                    continue
+                for process in brick.get("processes", {}).values():
+                    if process.get("target") == "outlet":
+                        process["target"] = "routing"
+            self.structure["routing"] = {
+                "attach_to": "hydro_unit",
+                "kind": "storage",
+                "processes": {"routing": {"kind": routing, "target": "outlet"}},
+            }
+
     def _define_structure_variants(
         self,
     ) -> list[tuple[list[str], list[str], dict[str, Any]]]:
@@ -353,6 +426,9 @@ class Socont(Model):
         self.parameter_aliases = {
             "slow_reservoir:capacity": "A",
             "slow_reservoir:response_factor": ["k_slow", "k_slow_1", "k_slow1"],
+            "slow_reservoir:outflow_exponent": "slow_exp",
+            "slow_reservoir:response_factor_threshold": "k_inter",
+            "slow_reservoir:threshold": "inter_thr",
             "slow_reservoir_2:response_factor": ["k_slow_2", "k_slow2"],
             "surface_runoff:response_factor": "k_quick",
         }

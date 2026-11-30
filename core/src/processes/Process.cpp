@@ -34,6 +34,7 @@
 #include "ProcessOutflowLinear.h"
 #include "ProcessOutflowLinearThreshold.h"
 #include "ProcessOutflowOverflow.h"
+#include "ProcessOutflowPowerLaw.h"
 #include "ProcessOutflowRest.h"
 #include "ProcessOutflowSlowcomp.h"
 #include "ProcessOutflowSnowHolding.h"
@@ -98,6 +99,13 @@ const std::unordered_map<string, ProcessEntry>& GetProcessRegistry() {
                 return std::make_unique<ProcessOutflowLinear>(b->GetWaterContainer());
             },
             &ProcessOutflowLinear::RegisterProcessSettings
+        }},
+
+        {"outflow:power_law", {
+            [](Brick* b) {
+                return std::make_unique<ProcessOutflowPowerLaw>(b->GetWaterContainer());
+            },
+            &ProcessOutflowPowerLaw::RegisterProcessSettings
         }},
 
         {"percolation:constant", {

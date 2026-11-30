@@ -443,6 +443,72 @@ def test_socont_power_law_percolation_off_matches_one_layer(tmp_path):
     np.testing.assert_allclose(no_percolation, one_layer, rtol=1e-10, atol=1e-12)
 
 
+def test_socont_power_law_slow_outflow_parameters():
+    socont = models.Socont(slow_outflow="outflow:power_law")
+    parameters = socont.generate_parameters()
+    assert parameters.has("slow_exp")
+    assert parameters.has("k_slow_1")
+
+
+def test_socont_unknown_slow_outflow_raises():
+    with pytest.raises(hb.ConfigurationError):
+        models.Socont(slow_outflow="outflow:unknown")
+
+
+def test_socont_power_law_slow_outflow_exponent_one_matches_linear(tmp_path):
+    linear, _, _ = _run_socont_sitter(tmp_path / "lin", {"lp": 0.5})
+    power, _, balance = _run_socont_sitter(
+        tmp_path / "pow",
+        {"lp": 0.5, "slow_exp": 1.0},
+        slow_outflow="outflow:power_law",
+    )
+    assert balance == pytest.approx(0, abs=1e-8)
+    np.testing.assert_allclose(power, linear, rtol=1e-6, atol=1e-8)
+
+
+def test_socont_power_law_slow_outflow_closes_water_balance(tmp_path):
+    linear, _, _ = _run_socont_sitter(tmp_path / "lin", {"lp": 0.5})
+    steep, _, balance = _run_socont_sitter(
+        tmp_path / "pow",
+        {"lp": 0.5, "slow_exp": 3.0},
+        slow_outflow="outflow:power_law",
+    )
+    assert balance == pytest.approx(0, abs=1e-8)
+    assert not np.allclose(linear, steep)
+
+
+def test_socont_routing_parameters():
+    socont = models.Socont(routing="routing:hbv")
+    assert "routing" in socont.structure
+    assert all(
+        process.get("target") != "outlet"
+        for name, brick in socont.structure.items()
+        if name != "routing" and brick.get("attach_to") == "hydro_unit"
+        for process in brick["processes"].values()
+    )
+    parameters = socont.generate_parameters()
+    assert "maxbas" in parameters.parameters["aliases"].sum()
+
+
+def test_socont_unknown_routing_raises():
+    with pytest.raises(hb.ConfigurationError):
+        models.Socont(routing="routing:unknown")
+
+
+def test_socont_routing_delays_and_closes_water_balance(tmp_path):
+    direct, _, _ = _run_socont_sitter(tmp_path / "direct", {"lp": 0.5})
+    identity, _, _ = _run_socont_sitter(
+        tmp_path / "one", {"lp": 0.5, "maxbas": 1.0}, routing="routing:hbv"
+    )
+    routed, _, balance = _run_socont_sitter(
+        tmp_path / "routed", {"lp": 0.5, "maxbas": 4.0}, routing="routing:hbv"
+    )
+    assert balance == pytest.approx(0, abs=1e-8)
+    assert np.allclose(direct, identity, atol=1e-6)
+    # A smoother hydrograph: the same volume, a lower day-to-day variability.
+    assert np.diff(routed).std() < np.diff(direct).std()
+
+
 def test_socont_creation_with_surface_runoff():
     models.Socont(surface_runoff="linear_storage")
 

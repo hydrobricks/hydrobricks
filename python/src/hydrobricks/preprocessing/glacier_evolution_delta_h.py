@@ -352,9 +352,11 @@ class GlacierEvolutionDeltaH:
             Distance between elevation bands in meters. Default is 10 m.
         pixel_based_approach
             Whether to compute the glacier area evolution from the topography.
-            If True, the glacier area is computed from the topography and the
-            ice thicknesses are updated accordingly. Otherwise, the glacier area
-            is updated based on the Bahr et al. (1997) formula.
+            If True, the ice is melted pixel by pixel and the glacier area of
+            each band is the area of the pixels that keep some ice. Otherwise, the
+            glacier area of each band shrinks with its thinning by the width
+            scaling of Seibert et al. (2018, Eq. 7), A = A_ref * (h / h_ref)^0.5
+            (see the update_width options of compute_lookup_table()).
             Default is True.
         land_cover
             Name of the glacier land cover to initialize. If None (default), the

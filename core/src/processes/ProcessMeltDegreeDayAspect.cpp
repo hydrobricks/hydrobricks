@@ -1,5 +1,8 @@
 #include "ProcessMeltDegreeDayAspect.h"
 
+#include <algorithm>
+#include <cctype>
+
 #include "Brick.h"
 #include "HydroUnit.h"
 #include "WaterContainer.h"
@@ -8,6 +11,7 @@ ProcessMeltDegreeDayAspect::ProcessMeltDegreeDayAspect(WaterContainer* container
     : ProcessMelt(container),
       _temperature(nullptr),
       _degreeDayFactor(nullptr),
+      _degreeDayFactorSecondary(nullptr),
       _meltingTemperature(nullptr) {}
 
 void ProcessMeltDegreeDayAspect::RegisterProcessSettings(SettingsModel* modelSettings) {
@@ -40,18 +44,36 @@ void ProcessMeltDegreeDayAspect::SetParameters(const ProcessSettings& processSet
     Process::SetParameters(processSettings);
     _meltingTemperature = GetParameterValuePointer(processSettings, "melting_temperature");
 
-    if (_aspectClass == "north" || _aspectClass == "N") {
-        _degreeDayFactor = GetParameterValuePointer(processSettings, "degree_day_factor_n");
-    } else if (_aspectClass == "south" || _aspectClass == "S") {
-        _degreeDayFactor = GetParameterValuePointer(processSettings, "degree_day_factor_s");
-    } else if (_aspectClass == "east" || _aspectClass == "west" || _aspectClass == "E" || _aspectClass == "W") {
+    string aspect = _aspectClass;
+    std::transform(aspect.begin(), aspect.end(), aspect.begin(), [](unsigned char c) { return std::toupper(c); });
+
+    auto factorEW = [&]() -> const float* {
         if (HasParameter(processSettings, "degree_day_factor_ew")) {
-            _degreeDayFactor = GetParameterValuePointer(processSettings, "degree_day_factor_ew");
-        } else if (HasParameter(processSettings, "degree_day_factor_we")) {
-            _degreeDayFactor = GetParameterValuePointer(processSettings, "degree_day_factor_we");
-        } else {
-            throw InputError("Missing parameter 'degree_day_factor_ew' or 'degree_day_factor_we'");
+            return GetParameterValuePointer(processSettings, "degree_day_factor_ew");
         }
+        if (HasParameter(processSettings, "degree_day_factor_we")) {
+            return GetParameterValuePointer(processSettings, "degree_day_factor_we");
+        }
+        throw InputError("Missing parameter 'degree_day_factor_ew' or 'degree_day_factor_we'");
+    };
+
+    _degreeDayFactorSecondary = nullptr;
+    if (aspect == "NORTH" || aspect == "N") {
+        _degreeDayFactor = GetParameterValuePointer(processSettings, "degree_day_factor_n");
+    } else if (aspect == "SOUTH" || aspect == "S") {
+        _degreeDayFactor = GetParameterValuePointer(processSettings, "degree_day_factor_s");
+    } else if (aspect == "EAST" || aspect == "WEST" || aspect == "E" || aspect == "W") {
+        _degreeDayFactor = factorEW();
+    } else if (aspect == "FLAT") {
+        // Flat terrain has no preferential exposure: use the intermediate (east-west) factor.
+        _degreeDayFactor = factorEW();
+    } else if (aspect == "NE" || aspect == "NW") {
+        // Intercardinal classes (8-class discretization): mean of the two neighbouring factors.
+        _degreeDayFactor = GetParameterValuePointer(processSettings, "degree_day_factor_n");
+        _degreeDayFactorSecondary = factorEW();
+    } else if (aspect == "SE" || aspect == "SW") {
+        _degreeDayFactor = GetParameterValuePointer(processSettings, "degree_day_factor_s");
+        _degreeDayFactorSecondary = factorEW();
     } else {
         throw InputError("Invalid aspect: " + _aspectClass);
     }
@@ -72,7 +94,11 @@ const vecDouble& ProcessMeltDegreeDayAspect::GetRates() {
 
     double melt = 0;
     if (_temperature->GetValue() >= *_meltingTemperature) {
-        melt = (_temperature->GetValue() - *_meltingTemperature) * *_degreeDayFactor;
+        double factor = *_degreeDayFactor;
+        if (_degreeDayFactorSecondary != nullptr) {
+            factor = 0.5 * (factor + *_degreeDayFactorSecondary);
+        }
+        melt = (_temperature->GetValue() - *_meltingTemperature) * factor;
     }
 
     return StoreRates({melt});

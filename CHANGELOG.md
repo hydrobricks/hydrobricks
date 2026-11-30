@@ -5,6 +5,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## Unreleased
+
+### Added
+
+- `calibration.transform` (project files, studies, `SpotpySetup`, `calibrate()`) takes a list of discharge transforms: the objective is then the mean of the metric over them, e.g. `[none, "power(0.2)"]` for the high and the low flows together (Garcia et al., 2017). A transform listed twice weighs twice.
+- `outflow:power_law`: a non-linear reservoir outflow `k * S * (S / S_max)^(n - 1)` (`response_factor`, `outflow_exponent` in [1, 6]); `n = 1` is the linear outflow.
+- Socont option `slow_outflow`: `outflow:linear` (default) or `outflow:power_law` (exponent `slow_exp`) for the slow reservoir.
+- Socont option `interflow`: a faster outflow of the slow reservoir above a storage threshold, `k_inter * (S - inter_thr)`, to the outlet. Default off.
+- Socont options `snow_water_retention_process` (e.g. `outflow:snow_holding`, `cwh`), `snow_refreezing_process` (e.g. `refreeze:degree_day`, `cfr`) and `rain_to_snowpack`: liquid water held and refrozen in the snowpack. Default off.
+- Socont option `routing`: `routing:hbv` routes every flow of each hydro unit to the outlet through the HBV triangular unit hydrograph (`maxbas`). Default off.
+
+### Fixed
+
+- `routing:hbv` and `routing:delay` were wrong on catchments with several hydro units: their schedule booked the area-weighted outlet flux as the water delivered, so the routed flow was not a convolution of the inflow (peaks shifted and overshooting, up to 1.7 mm/d on a test catchment). Results of models routed with `maxbas > 1` on several units change. `routing:hbv` also reads its inflow as rates, making it exact with `euler_explicit` too (Heun and RK4 remain inexact for both routings).
+
+
 ## 0.9.6 - 2026-11-12
 
 ### Added

@@ -1060,6 +1060,36 @@ PROCESS_PARAM_SPECS: dict[str, list[ParamSpec]] = {
             mandatory=False,
         ),
     ],
+    # Gravitational snow transport of wflow_sbm (Wflow.jl lateral_snow_transport!).
+    "transport:snow_wflow": [
+        ParamSpec(
+            name="max_fraction",
+            unit="-",
+            aliases=["snow_wflow_max_fraction"],
+            min=0,
+            max=1,
+            default=0.5,
+            mandatory=False,
+        ),
+        ParamSpec(
+            name="reference_slope",
+            unit="°",
+            aliases=["snow_wflow_reference_slope"],
+            min=30,
+            max=89,
+            default=80,
+            mandatory=False,
+        ),
+        ParamSpec(
+            name="reference_swe",
+            unit="mm",
+            aliases=["snow_wflow_reference_swe"],
+            min=100,
+            max=20000,
+            default=10000,
+            mandatory=False,
+        ),
+    ],
     "transport:snow_redistribution_frey": [
         ParamSpec(
             name="correction",

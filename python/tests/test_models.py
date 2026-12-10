@@ -794,11 +794,21 @@ def test_snow_redistribution_frey_registers_parameters(kind):
     assert all("snowpack" in c for c in hv_rows["component"])
 
 
+def test_snow_transport_wflow_registers_parameters():
+    """wflow's gravitational snow transport, with wflow's constants as defaults."""
+    parameters = models.Socont(snow_redistribution="transport:snow_wflow")
+    parameters = parameters.generate_parameters()
+    assert parameters.get("snow_wflow_max_fraction") == 0.5
+    assert parameters.get("snow_wflow_reference_slope") == 80
+    assert parameters.get("snow_wflow_reference_swe") == 10000
+
+
 @pytest.mark.parametrize(
     "kind",
     [
         "transport:snow_redistribution_frey",
         "transport:snow_redistribution_frey_dynamic",
+        "transport:snow_wflow",
     ],
 )
 def test_snow_redistribution_frey_closes_water_balance(kind):

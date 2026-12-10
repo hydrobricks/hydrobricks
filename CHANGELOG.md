@@ -16,7 +16,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Socont options `snow_water_retention_process` (e.g. `outflow:snow_holding`, `cwh`), `snow_refreezing_process` (e.g. `refreeze:degree_day`, `cfr`) and `rain_to_snowpack`: liquid water held and refrozen in the snowpack. Default off.
 - Socont option `routing`: `routing:hbv` routes every flow of each hydro unit to the outlet through the HBV triangular unit hydrograph (`maxbas`). Default off.
 - Project and study files: `actions.snow_to_ice` attaches the yearly snow-to-ice transformation (`ActionGlacierSnowToIceTransformation`), which moves the snow left on the glacier into the ice at the end of the accumulation season: `land_cover` (a glacier cover or a list of them, default `glacier`), `update_month` (default `September`) and `update_day` (default 30); `snow_to_ice: true` takes the defaults. It needs a finite ice storage. The continuous transformations remain selected with the `snow_ice_transformation` model option.
+- GR4J and GR6J take `glacier` land covers, following the GSM (Schaefli et al., 2005) as Socont does: the glacier rain + snowmelt and ice melt drain through two linear reservoirs (`k_snow`, `k_ice`) to the outlet, bypassing the GR stores, which keep their equations for the ice-free area. A glacier needs a snow melt process; with CemaNeige the ice melts by degree-day. New options `glacier_infinite_storage`, `glacier_module` and `snow_ice_transformation`; with `lumped_runoff` the glacier covers stay on the hydro units. The glacier actions (`glacier_evolution`, `snow_to_ice`) thus work with every model.
+- HBV (HBV-96) and PREVAH-UniBE take the `snow_ice_transformation` option (`transform:snow_ice_constant` or `transform:snow_ice_swat`) on their glacier covers, as Socont does. The glacier actions (`glacier_evolution`, `snow_to_ice`) already worked with every model having a glacier cover.
 - `compute_ice_thickness_change(extent=...)`: the glacier extent the observed delta-h curve spans. `'new'` (default, as before) keeps the bands still glacierized in the new raster, for a simulation starting from the new state; `'old'` also keeps the bands where the glacier vanished, for a simulation starting from the old state.
+- GR4J and GR6J take the snow options `snow_water_retention_process`, `snow_refreezing_process` and `rain_to_snowpack`, and custom structures `snow_rain_process`: every model now accepts the same snow options, with its own defaults.
+
+### Changed
+
+- GR4J and GR6J use CemaNeige by default (`snow_melt_process="melt:cemaneige"`), as airGR's GR4J/GR6J-CemaNeige; it was no snow. The forcing then needs `temperature` (and `temperature_min` and `temperature_max` for the hydro units below 1500 m), and the parameters `Kf` and `Cn` need values. Set `snow_melt_process=None` (`null` in project files) for the original model without snow.
+- `snow_melt_process=None` builds no snow in every model, as it did in GR4J and GR6J; Socont, HBV and PREVAH-UniBE silently used `melt:degree_day` instead. A glacier cover without snow raises a `ConfigurationError` in every model.
+- `refreeze:degree_day` in HBV accepts `melt:degree_day_seasonal` as well as `melt:degree_day` (the core accepts any degree-day melt, as PREVAH-UniBE already did).
+- An unknown `glacier_module` raises an error even without a glacier cover; GR4J and GR6J ignored it. The glacier module is now loaded only when the model has a glacier cover.
 
 ### Fixed
 
@@ -28,6 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `compute_ice_thickness_change(nodata=...)` had no effect for a negative nodata value (e.g. -9999): the cells were clipped to 0 (ice-free) before being flagged as nodata.
 - Delta-h of a glacier within a single elevation band: the normalized elevation divided by zero (NaN), and the small-glacier curve, 0 at the top, made the scaling factor infinite. The single band now takes the whole change.
 - The glacier evolution actions compare the initial glacier area of the lookup table with the glacier cover with a tolerance relative to the unit area (1e-6) instead of 1e-8 m², so that a rounded fraction is accepted.
+- Project files offered the abstract `HBV` base as model `hbv`, which failed with "Can't instantiate abstract class HBV"; abstract classes are no longer model names (use `hbv96`).
 - `ActionGlacierSnowToIceTransformation.get_month()` and `get_day()` always failed (`AttributeError`): the C++ action did not expose its date. Both are now bound.
 
 

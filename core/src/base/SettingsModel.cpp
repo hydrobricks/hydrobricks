@@ -586,7 +586,8 @@ void SettingsModel::AddSnowIceTransformation(const string& transformationProcess
     }
 }
 
-void SettingsModel::AddSnowRedistribution(const string& redistributionProcess, bool skipGlaciers) {
+void SettingsModel::AddSnowRedistribution(const string& redistributionProcess, bool skipGlaciers,
+                                          bool moveLiquidWater) {
     assert(_selectedStructure);
 
     for (int brickSettingsIndex : _selectedStructure->landCoverBricks) {
@@ -597,6 +598,12 @@ void SettingsModel::AddSnowRedistribution(const string& redistributionProcess, b
         SelectHydroUnitBrickByName(brickSettings.name + "_snowpack");
         AddBrickProcess("snow_redistribution", redistributionProcess, "lateral:snow");
         SetProcessOutputsAsInstantaneous();
+        if (moveLiquidWater) {
+            // The liquid water held in the snowpack moves with its snow, to the liquid water of the receiving
+            // snowpacks. Declared after the snow transport, whose rates of the step it reads.
+            AddBrickProcess("snow_redistribution_liquid_water", "transport:snow_liquid_water", "lateral:water");
+            SetProcessOutputsAsInstantaneous();
+        }
     }
 }
 

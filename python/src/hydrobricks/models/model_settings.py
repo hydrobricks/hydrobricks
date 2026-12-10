@@ -257,6 +257,7 @@ class ModelSettings:
         snow_rain_process: str | None = None,
         snow_ice_transformation: str | None = None,
         snow_redistribution: str | None = None,
+        snow_redistribution_liquid_water: bool = False,
         snow_water_retention_process: str | None = None,
         snow_refreezing_process: str | None = None,
         snow_sublimation_process: str | None = None,
@@ -286,6 +287,9 @@ class ModelSettings:
             Snow and ice transformation method (optional)
         snow_redistribution
             Snow redistribution method (optional)
+        snow_redistribution_liquid_water
+            Move the liquid water held in the snowpack with its snow (needs
+            snow_redistribution and snow_water_retention_process; ignored otherwise).
         snow_water_retention_process
             Outflow process of the snowpack liquid water storage (optional). When
             provided, the snowpacks are generated with liquid water retention: the
@@ -423,7 +427,13 @@ class ModelSettings:
             if snow_ice_transformation:
                 self.settings.add_snow_ice_transformation(snow_ice_transformation)
             if snow_redistribution:
-                self.settings.add_snow_redistribution(snow_redistribution)
+                self.settings.add_snow_redistribution(
+                    snow_redistribution,
+                    move_liquid_water=bool(
+                        snow_redistribution_liquid_water
+                        and snow_water_retention_process
+                    ),
+                )
             if snow_sublimation_process:
                 self.settings.add_snowpack_sublimation(snow_sublimation_process)
 

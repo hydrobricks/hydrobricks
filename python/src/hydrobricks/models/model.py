@@ -66,6 +66,9 @@ SNOW_DEFAULTS: dict[str, Any] = {
     "snow_melt_process": "melt:degree_day",
     "snow_rain_process": None,
     "snow_redistribution": None,
+    # Whether the liquid water held in the snowpack moves with the redistributed snow.
+    # None: as the method does (wflow moves it; SnowSlide and Frey & Holzmann do not).
+    "snow_redistribution_liquid_water": None,
     "snow_sublimation_process": None,
     "snow_water_retention_process": None,
     "snow_refreezing_process": None,
@@ -1517,6 +1520,22 @@ class Model(ABC):
         The water retention requirements (for refreezing and for routing the rain to
         the snowpacks) are checked when the snowpacks are generated.
         """
+        if self.options.get("snow_redistribution_liquid_water"):
+            missing = [
+                name
+                for name in ("snow_redistribution", "snow_water_retention_process")
+                if self.options.get(name) is None
+            ]
+            if missing:
+                raise ConfigurationError(
+                    f"Moving the snowpack liquid water with the redistributed snow "
+                    f"('snow_redistribution_liquid_water') needs "
+                    f"{' and '.join(repr(name) for name in missing)}.",
+                    item_name="snow_redistribution_liquid_water",
+                    item_value=True,
+                    reason="Missing snow option",
+                )
+
         refreezing = self.options.get("snow_refreezing_process")
         melt = self.options.get("snow_melt_process")
         if (
@@ -1533,6 +1552,23 @@ class Model(ABC):
                 item_value=melt,
                 reason="Incompatible option",
             )
+
+    def _snow_redistribution_liquid_water(self) -> bool:
+        """Whether the liquid water held in the snowpack moves with its snow.
+
+        Unset ('snow_redistribution_liquid_water' None), it follows the method: wflow
+        moves the liquid water, SnowSlide and Frey & Holzmann do not. There is liquid
+        water to move only with a snow water retention process.
+        """
+        redistribution = self.options.get("snow_redistribution")
+        if redistribution is None:
+            return False
+        if self.options.get("snow_water_retention_process") is None:
+            return False
+        liquid = self.options.get("snow_redistribution_liquid_water")
+        if liquid is None:
+            return redistribution == "transport:snow_wflow"
+        return bool(liquid)
 
     def _set_glacier_defaults(self, module: str = "gsm") -> None:
         """Set the glacier options and allow the glacier land cover type.
@@ -1679,6 +1715,7 @@ class Model(ABC):
             snow_rain_process=snow["snow_rain_process"],
             snow_ice_transformation=self.options.get("snow_ice_transformation"),
             snow_redistribution=snow["snow_redistribution"],
+            snow_redistribution_liquid_water=self._snow_redistribution_liquid_water(),
             snow_water_retention_process=snow["snow_water_retention_process"],
             snow_refreezing_process=snow["snow_refreezing_process"],
             snow_sublimation_process=snow["snow_sublimation_process"],

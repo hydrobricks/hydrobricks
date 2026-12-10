@@ -65,8 +65,27 @@ class ProcessLateral : public Process {
         return true;
     }
 
+    /**
+     * Get the content of the source container the last change rates were computed from.
+     *
+     * @return The content [mm] (0 before the first computation).
+     */
+    [[nodiscard]] double GetRateSourceContent() const noexcept {
+        return _rateSourceContent;
+    }
+
+    /**
+     * Get the change rates of the last computation (one per output).
+     *
+     * @return The change rates [mm/d].
+     */
+    [[nodiscard]] const vecDouble& GetLastChangeRates() const noexcept {
+        return _changeRates;
+    }
+
   protected:
     vecDouble _weights;
+    double _rateSourceContent = 0.0;  // Source content the last rates were computed from [mm]
 };
 
 #endif  // HYDROBRICKS_PROCESS_LATERAL_H

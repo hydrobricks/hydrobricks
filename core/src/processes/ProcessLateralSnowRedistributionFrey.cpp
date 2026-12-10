@@ -155,6 +155,7 @@ const vecDouble& ProcessLateralSnowRedistributionFrey::GetRates() {
     _changeRates.assign(_outputs.size(), 0.0);
 
     double swe = _container->GetContentWithChanges();  // [mm] Snow Water Equivalent
+    _rateSourceContent = swe;
     if (swe <= 0.0) {
         return _changeRates;
     }

@@ -23,6 +23,7 @@
 #include "ProcessInfiltrationSocont.h"
 #include "ProcessInterceptionGR4J.h"
 #include "ProcessInterceptionMenzel.h"
+#include "ProcessLateralSnowLiquidWater.h"
 #include "ProcessLateralSnowRedistributionFrey.h"
 #include "ProcessLateralSnowSlide.h"
 #include "ProcessLateralSnowWflow.h"
@@ -494,6 +495,17 @@ const std::unordered_map<string, ProcessEntry>& GetProcessRegistry() {
                     std::format("Trying to apply transport processes to unsupported brick: {}", b->GetName()));
             },
             &ProcessLateralSnowWflow::RegisterProcessSettings
+        }},
+
+        {"transport:snow_liquid_water", {
+            [](Brick* b) -> std::unique_ptr<Process> {
+                if (b->GetCategory() == BrickCategory::Snowpack) {
+                    return std::make_unique<ProcessLateralSnowLiquidWater>(b->GetWaterContainer());
+                }
+                throw ModelConfigError(
+                    std::format("Trying to apply transport processes to unsupported brick: {}", b->GetName()));
+            },
+            &ProcessLateralSnowLiquidWater::RegisterProcessSettings
         }},
 
         {"transport:snow_redistribution_frey", {

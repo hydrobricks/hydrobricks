@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <memory>
 #include <numbers>
@@ -148,4 +149,103 @@ TEST_F(SnowTransportWflowModel, ConservesMassAndMovesSnowDownslope) {
     double totSwe = logger->GetTotalSnowStorageChanges();
     double totSnowInput = 8 * 100.0;
     EXPECT_NEAR(totSnowInput, totSwe, 0.01);
+}
+
+namespace {
+
+// The five-unit chain of the fixture, with a single (ground) land cover.
+SettingsBasin BuildGroundChain() {
+    SettingsBasin basinSettings;
+    const double slopes[] = {80, 60, 40, 20, 0};
+    for (int i = 0; i < 5; ++i) {
+        basinSettings.AddHydroUnit(i + 1, 100, 2400 - 100 * i);
+        basinSettings.AddHydroUnitPropertyDouble("slope", slopes[i], "degree");
+        basinSettings.AddLandCover("ground", "", 1.0);
+    }
+    for (int i = 1; i < 5; ++i) {
+        basinSettings.AddLateralConnection(i, i + 1, 1.0);
+    }
+    return basinSettings;
+}
+
+struct LiquidWaterRun {
+    double balance;
+    double summitLiquid;
+    double valleyLiquid;
+};
+
+/**
+ * Runs the five-unit chain with snow water retention (melt and rain held in the snowpack), the wflow snow
+ * transport, and optionally the transport of the liquid water held in the snowpack.
+ */
+LiquidWaterRun RunWithWaterRetention(SettingsBasin basinSettings, bool moveLiquidWater) {
+    SettingsModel settings;
+    settings.SetSolver("heun_explicit");
+    settings.SetTimer("2020-01-01", "2020-01-10", 1, "day");
+    settings.SetLogAll(true);
+    settings.GeneratePrecipitationSplitters(true);
+    settings.AddLandCoverBrick("ground", "ground");
+    settings.GenerateSnowpacksWithWaterRetention("melt:degree_day", "outflow:snow_holding", true);
+    settings.SelectHydroUnitBrick("ground_snowpack");
+    settings.SelectProcess("melt");
+    settings.SetProcessParameterValue("degree_day_factor", 3.0f);
+    settings.AddSnowRedistribution("transport:snow_wflow", false, moveLiquidWater);
+    settings.SelectHydroUnitBrick("ground");
+    settings.AddBrickProcess("outflow", "outflow:direct");
+    settings.AddProcessOutput("outlet");
+    settings.AddLoggingToItem("outlet");
+
+    Subbasin subbasin;
+    EXPECT_TRUE(subbasin.Initialize(basinSettings));
+    ModelHydro model(&subbasin);
+    EXPECT_TRUE(model.Initialize(settings, basinSettings, false));
+
+    // Heavy snowfall, then mild days melting part of it into the snowpack liquid water.
+    auto precip = std::make_unique<TimeSeriesDataRegular>(GetMJD(2020, 1, 1), GetMJD(2020, 1, 10), 1, TimeUnit::Day);
+    precip->SetValues({500.0, 500.0, 500.0, 500.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0});
+    auto tsPrecip = std::make_unique<TimeSeriesUniform>(VariableType::Precipitation);
+    tsPrecip->SetData(std::move(precip));
+    auto temperature = std::make_unique<TimeSeriesDataRegular>(GetMJD(2020, 1, 1), GetMJD(2020, 1, 10), 1,
+                                                               TimeUnit::Day);
+    temperature->SetValues({-10.0, -10.0, -10.0, -10.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0});
+    auto tsTemp = std::make_unique<TimeSeriesUniform>(VariableType::Temperature);
+    tsTemp->SetData(std::move(temperature));
+    EXPECT_TRUE(model.AddTimeSeries(std::move(tsPrecip)));
+    EXPECT_TRUE(model.AddTimeSeries(std::move(tsTemp)));
+    EXPECT_TRUE(model.AttachTimeSeriesToHydroUnits());
+
+    EXPECT_TRUE(model.Run());
+
+    Logger* logger = model.GetLogger();
+    double precipTotal = (4 * 500.0 + 10.0);  // Uniform over the equal-area units [mm]
+    LiquidWaterRun result{};
+    result.balance = logger->GetTotalOutletDischarge() + logger->GetTotalSnowStorageChanges() +
+                     logger->GetTotalWaterStorageChanges() - precipTotal;
+
+    const vecStr& labels = logger->GetHydroUnitLabels();
+    auto it = std::find(labels.begin(), labels.end(), "ground_snowpack:water_content");
+    EXPECT_NE(it, labels.end());
+    auto index = static_cast<size_t>(std::distance(labels.begin(), it));
+    const vecAxxd& values = logger->GetHydroUnitValues();
+    result.summitLiquid = values[index](5, 0);
+    result.valleyLiquid = values[index](5, 4);
+    return result;
+}
+
+}  // namespace
+
+TEST(SnowTransportWflow, LiquidWaterMovesWithTheSnow) {
+    SettingsBasin basinSettings = BuildGroundChain();
+
+    LiquidWaterRun snowOnly = RunWithWaterRetention(basinSettings, false);
+    LiquidWaterRun withWater = RunWithWaterRetention(basinSettings, true);
+
+    // Both conserve mass.
+    EXPECT_NEAR(snowOnly.balance, 0.0, 1e-6);
+    EXPECT_NEAR(withWater.balance, 0.0, 1e-6);
+
+    // The steep summit sends liquid water downslope with its snow: it keeps less, and the valley gets more.
+    EXPECT_GT(snowOnly.summitLiquid, 0.0);
+    EXPECT_LT(withWater.summitLiquid, snowOnly.summitLiquid);
+    EXPECT_GT(withWater.valleyLiquid, snowOnly.valleyLiquid);
 }

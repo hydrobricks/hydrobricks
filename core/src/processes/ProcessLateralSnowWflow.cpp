@@ -62,6 +62,7 @@ const vecDouble& ProcessLateralSnowWflow::GetRates() {
     _changeRates.assign(_outputs.size(), 0.0);
 
     double swe = _container->GetContentWithChanges();  // [mm]
+    _rateSourceContent = swe;
     double fraction = TransportFraction(_slopeDeg, swe, *_maxFraction, *_referenceSlope, *_referenceSwe);
     if (fraction <= 0.0) {
         return _changeRates;

@@ -794,6 +794,37 @@ def test_snow_redistribution_frey_registers_parameters(kind):
     assert all("snowpack" in c for c in hv_rows["component"])
 
 
+@pytest.mark.parametrize(
+    "kind, liquid_water, expected",
+    [
+        ("transport:snow_wflow", None, True),  # wflow moves the liquid water
+        ("transport:snow_slide", None, False),
+        ("transport:snow_redistribution_frey", None, False),
+        ("transport:snow_wflow", False, False),
+        ("transport:snow_slide", True, True),
+    ],
+)
+def test_snow_redistribution_liquid_water_option(kind, liquid_water, expected):
+    model = models.Socont(
+        snow_redistribution=kind,
+        snow_water_retention_process="outflow:snow_holding",
+        snow_redistribution_liquid_water=liquid_water,
+    )
+    assert ("snow_liquid_water" in str(model.settings.get_structure())) == expected
+
+
+def test_snow_redistribution_liquid_water_needs_retention():
+    """Without retention there is no liquid water: unset, the option is ignored;
+    set, it raises."""
+    model = models.Socont(snow_redistribution="transport:snow_wflow")
+    assert "snow_liquid_water" not in str(model.settings.get_structure())
+    with pytest.raises(hb.ConfigurationError, match="snow_water_retention_process"):
+        models.Socont(
+            snow_redistribution="transport:snow_wflow",
+            snow_redistribution_liquid_water=True,
+        )
+
+
 def test_snow_transport_wflow_registers_parameters():
     """wflow's gravitational snow transport, with wflow's constants as defaults."""
     parameters = models.Socont(snow_redistribution="transport:snow_wflow")
@@ -811,15 +842,28 @@ def test_snow_transport_wflow_registers_parameters():
         "transport:snow_wflow",
     ],
 )
-def test_snow_redistribution_frey_closes_water_balance(kind):
+@pytest.mark.parametrize("liquid_water", [False, True])
+def test_snow_redistribution_frey_closes_water_balance(kind, liquid_water):
+    """Every snow transport conserves mass, also when the liquid water held in the
+    snowpack moves with the snow."""
     tmp_dir = tempfile.TemporaryDirectory()
 
+    options = {}
+    if liquid_water:
+        options = dict(
+            snow_water_retention_process="outflow:snow_holding",
+            rain_to_snowpack=True,
+            snow_redistribution_liquid_water=True,
+        )
     socont = models.Socont(
         soil_storage_nb=1,
         surface_runoff="linear_storage",
         snow_redistribution=kind,
         record_all=True,
+        **options,
     )
+    labels = str(socont.settings.get_structure())
+    assert ("snow_liquid_water" in labels) == liquid_water
 
     parameters = socont.generate_parameters()
     parameters.set_values({"a_snow": 3, "k_quick": 0.05, "A": 200, "k_slow": 0.001})

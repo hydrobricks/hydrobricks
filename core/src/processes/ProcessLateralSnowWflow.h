@@ -21,10 +21,10 @@
  * capacity and no snow density. The defaults are wflow's: max_fraction = 0.5, reference_slope = 80 degrees
  * (wflow uses tan 80° = 5.67) and reference_swe = 10 m.
  *
- * Differences from wflow: the snow is distributed over the lateral connections of the hydro unit (by their
+ * Difference from wflow: the snow is distributed over the lateral connections of the hydro unit (by their
  * weights and the target area fractions) instead of going to the single downstream cell of the drainage
- * network, and only the snow moves, not the liquid water held in the snowpack (wflow moves it with the same
- * fraction).
+ * network. The liquid water held in the snowpack moves with the same fraction, as in wflow, through the
+ * companion process transport:snow_liquid_water (ProcessLateralSnowLiquidWater).
  */
 class ProcessLateralSnowWflow : public ProcessLateral {
   public:

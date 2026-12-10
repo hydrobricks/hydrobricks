@@ -441,8 +441,11 @@ class SettingsModel {
      *
      * @param redistributionProcess name of the redistribution process.
      * @param skipGlaciers if true, do not redistribute snow for snowpacks on glaciers.
+     * @param moveLiquidWater if true, the liquid water held in the snowpack moves with its snow (needs a snow water
+     * retention process).
      */
-    void AddSnowRedistribution(const string& redistributionProcess = "transport:snow_slide", bool skipGlaciers = false);
+    void AddSnowRedistribution(const string& redistributionProcess = "transport:snow_slide", bool skipGlaciers = false,
+                               bool moveLiquidWater = false);
 
     /**
      * Generate snowpacks with water retention.

@@ -161,7 +161,8 @@ Deferred from the routing PRs, in rough order of value:
 | Parallel evaluation of independent branches | Medium | Tier 3; see gap 9. |
 
 Two open questions on Muskingum-Cunge, raised by the analytical validation in
-`core/tests/src/ReachValidationTest.cpp`:
+`core/tests/src/ReachValidationTest.cpp`. The measurements behind them are tabulated in
+`multi_sub_basin_routing.md` §7:
 
 - **Whether to keep the sub-reach division as it stands.** The Ponce and Theurer
   criterion splits a reach into sub-reaches routed in series. Measured against the exact

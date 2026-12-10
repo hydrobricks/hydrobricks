@@ -26,7 +26,7 @@ datasets, ...), which makes the formulation generic::
         socont2: {model: {name: socont, options: {soil_storage_nb: 2}},
                   calibration: {parameters: [a_snow, A, k_slow_1]}}
         gr4j:    {model: {name: gr4j},
-                  calibration: {parameters: [X1, X2, X3, X4]}}
+                  calibration: {parameters: [X1, X2, X3, X4, Kf, Cn]}}
 
     matrix:
       catchment: [appenzell, stgallen]

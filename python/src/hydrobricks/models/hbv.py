@@ -7,7 +7,6 @@ from typing import Any
 from hydrobricks._exceptions import ConfigurationError, ModelError
 from hydrobricks.land_covers import WATER_COVER_TYPE
 from hydrobricks.models.model import Model
-from hydrobricks.modules.glacier import GlacierModule
 
 logger = logging.getLogger(__name__)
 
@@ -31,9 +30,10 @@ class HBV(Model):
 
     Options
     -------
-    snow_melt_process : str
-        Snowmelt method (default: 'melt:degree_day'). Must be 'melt:degree_day'
-        when snow refreezing is enabled.
+    snow_melt_process : str or None
+        Snowmelt method (default: 'melt:degree_day'); None for no snow. With the
+        'refreeze:degree_day' refreezing, it must be 'melt:degree_day' or
+        'melt:degree_day_seasonal'.
     snow_water_retention_process : str or None
         Outflow process of the snowpack liquid water storage (default:
         'outflow:snow_holding', the HBV holding capacity CWH). None disables the
@@ -82,6 +82,11 @@ class HBV(Model):
         Glacier formulation to plug in (default: 'gsm', the Glacier Sub-Model of
         GSM-SOCONT: two linear reservoirs for the glacierized-area rain + snowmelt
         and ice melt).
+    snow_ice_transformation : str or None
+        Continuous transformation of the glacier snowpack into ice (default: None):
+        'transform:snow_ice_constant' or 'transform:snow_ice_swat'. Needs a glacier
+        land cover; the yearly alternative is the
+        :class:`~hydrobricks.actions.ActionGlacierSnowToIceTransformation` action.
 
     Land covers
     -----------
@@ -102,19 +107,16 @@ class HBV(Model):
         super().__init__(name=name, **kwargs)
 
         # Default options
-        self.options["snow_melt_process"] = "melt:degree_day"
-        self.options["snow_water_retention_process"] = "outflow:snow_holding"
-        self.options["snow_refreezing_process"] = "refreeze:degree_day"
-        self.options["rain_to_snowpack"] = True
-        self.options["snow_rain_process"] = None
-        self.options["snow_redistribution"] = None
-        self.options["snow_sublimation_process"] = None
+        self._set_snow_defaults(
+            snow_water_retention_process="outflow:snow_holding",
+            snow_refreezing_process="refreeze:degree_day",
+            rain_to_snowpack=True,
+        )
         self.options["share_soil"] = False
         self.options["forest_interception"] = False
         self.options["canopy_interception_process"] = "outflow:threshold"
-        self.options["glacier_infinite_storage"] = True
-        self.options["glacier_module"] = "gsm"
-        self.allowed_land_cover_types = ["open", "forest", "water", "glacier"]
+        self.allowed_land_cover_types = ["open", "forest", "water"]
+        self._set_glacier_defaults("gsm")
 
         self._set_options(kwargs)
 
@@ -176,11 +178,6 @@ class HBV(Model):
             name
             for name, cover_type in zip(self.land_cover_names, self.land_cover_types)
             if cover_type == WATER_COVER_TYPE
-        ]
-        self._glacier_cover_names = [
-            name
-            for name, cover_type in zip(self.land_cover_names, self.land_cover_types)
-            if cover_type == "glacier"
         ]
         soil_cover_names = [
             name
@@ -265,13 +262,7 @@ class HBV(Model):
         # catchment-level reservoirs draining to the outlet, bypassing the soil routine.
         # The snow on the glacier still melts through its (generated) snowpack; ice melt
         # is suppressed while snow covers it.
-        self._glacier_module = GlacierModule.get_module(self.options["glacier_module"])
-        self._glacier_module.add_bricks(
-            self.structure,
-            self._glacier_cover_names,
-            melt_process=self.options["snow_melt_process"],
-            options=self.options,
-        )
+        self._add_glacier_bricks(self.options["snow_melt_process"])
 
         # Water covers: an exclusive open-water cover with no soil/snow. All precip
         # enters a water storage directly; it evaporates at the potential rate and
@@ -412,42 +403,12 @@ class HBV(Model):
             self.parameter_aliases[f"{water_name}_storage:response_factor"] = [alias]
 
         # Glacier-area reservoir response factors, from the (pluggable) glacier module.
-        if self._glacier_module is not None:
-            self.parameter_aliases.update(
-                self._glacier_module.parameter_aliases(self._glacier_cover_names)
-            )
+        self._add_glacier_parameter_aliases()
 
     def _define_parameter_constraints(self) -> None:
         """Define parameter constraints (none required for HBV)."""
         self.parameter_constraints = []
 
     def _set_specific_options(self, kwargs: dict[str, Any]) -> None:
-        """Set and validate HBV-specific configuration options."""
-        retention = self.options.get("snow_water_retention_process")
-        refreezing = self.options.get("snow_refreezing_process")
-
-        if self.options.get("rain_to_snowpack") and retention is None:
-            raise ConfigurationError(
-                "Routing the rain to the snowpacks requires a snow water "
-                "retention process.",
-                item_name="rain_to_snowpack",
-                item_value=True,
-                reason="Missing snow water retention process",
-            )
-
-        if refreezing is not None:
-            if retention is None:
-                raise ConfigurationError(
-                    "Snow refreezing requires a snow water retention process.",
-                    item_name="snow_refreezing_process",
-                    item_value=refreezing,
-                    reason="Missing snow water retention process",
-                )
-            if self.options.get("snow_melt_process") != "melt:degree_day":
-                raise ConfigurationError(
-                    "The refreeze:degree_day process requires the melt:degree_day "
-                    "snow melt process.",
-                    item_name="snow_melt_process",
-                    item_value=self.options.get("snow_melt_process"),
-                    reason="Incompatible option",
-                )
+        """No model-specific option to check: the snow options are checked
+        by :class:`Model`."""

@@ -162,7 +162,10 @@ def _run_model(
     )
     forcing = _load_forcing(hydro_units, meteo_path)
 
-    model = models.GR6J(discrete=discrete, record_all=record_all)
+    # No snow: the reference runs are the plain GR6J (CemaNeige is the default).
+    model = models.GR6J(
+        discrete=discrete, record_all=record_all, snow_melt_process=None
+    )
     parameters = model.generate_parameters()
     parameters.set_values({"X1": X1, "X2": X2, "X3": X3, "X4": X4, "X5": X5, "X6": X6})
 

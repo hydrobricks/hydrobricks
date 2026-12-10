@@ -1,3 +1,4 @@
+import copy
 import os.path
 from pathlib import Path
 
@@ -1352,6 +1353,171 @@ def test_snow_ice_transformation_process(tmp_path, process, parameters):
         assert project.parameters.get(name) == value
     discharge = project.run()
     assert np.all(discharge.to_numpy() >= 0)
+
+
+GLACIER_MODEL_PARAMETERS = {
+    "hbv96": {
+        "a_snow": 3,
+        "a_ice": 6,
+        "fc": 200,
+        "lp": 0.8,
+        "beta": 2,
+        "percol": 1,
+        "k_uz": 0.1,
+        "alpha": 0.5,
+        "k_lz": 0.02,
+        "maxbas": 2,
+        "k_snow": 0.5,
+        "k_ice": 0.3,
+    },
+    "prevah_unibe": {
+        "a_snow_min": 1.5,
+        "a_snow_max": 4.5,
+        "a_ice_min": 2,
+        "a_ice_max": 6,
+        "fc": 300,
+        "lp": 0.9,
+        "beta": 2,
+        "k0": 0.5,
+        "k1": 0.2,
+        "sgrluz": 10,
+        "cperc": 0.1,
+        "k_gw1": 0.05,
+        "k_gw2": 0.01,
+        "k_snow": 0.5,
+        "k_ice": 0.3,
+    },
+}
+
+
+@needs_catchment_packages
+@pytest.mark.parametrize("model", ["hbv96", "prevah_unibe"])
+@pytest.mark.parametrize(
+    "process, extra, yearly",
+    [
+        ("transform:snow_ice_constant", {"snow_ice_rate": 0.5}, False),
+        ("transform:snow_ice_swat", {}, True),
+    ],
+)
+def test_snow_to_ice_in_other_glacier_models(tmp_path, model, process, extra, yearly):
+    """The snow-to-ice processes and the yearly action work for every model that
+    has a glacier cover, not only Socont."""
+    config = snow_to_ice_config(tmp_path)
+    options = {
+        "land_cover_types": ["open", "glacier"],
+        "land_cover_names": ["ground", "glacier"],
+        "glacier_infinite_storage": False,
+    }
+    if model == "prevah_unibe":
+        # The default Hock melt needs a radiation forcing this project lacks.
+        options["snow_melt_process"] = "melt:degree_day_seasonal"
+    config["model"] = {"name": model, "options": options}
+    config["parameters"] = dict(GLACIER_MODEL_PARAMETERS[model])
+
+    reference = hb.load_project(copy.deepcopy(config), base_dir=GLETSCH_DIR).run()
+
+    config["model"]["options"]["snow_ice_transformation"] = process
+    config["parameters"].update(extra)
+    if yearly:
+        config["actions"] = {"snow_to_ice": True}
+    project = hb.load_project(config, base_dir=GLETSCH_DIR)
+    assert project.model.get_action_count() == (1 if yearly else 0)
+    discharge = project.run()
+
+    assert np.all(discharge.to_numpy() >= 0)
+    # The snow turned into ice changes the glacier melt, hence the discharge.
+    assert not np.allclose(discharge.to_numpy(), reference.to_numpy())
+
+
+GR_GLACIER_PARAMETERS = {
+    "X1": 300,
+    "X2": 0.0,
+    "X3": 80,
+    "X4": 1.7,
+    "a_snow": 3,
+    "a_ice": 6,
+    "k_snow": 0.5,
+    "k_ice": 0.3,
+}
+
+
+def gr_glacier_config(tmp_path, model, **options):
+    """A Gletsch GR4J/GR6J project with a glacier cover (degree-day snow)."""
+    config = glacier_config(
+        tmp_path,
+        ["open", "glacier"],
+        ["ground", "glacier"],
+        glacier={"outline": "glaciers/sgi_2016.shp"},
+    )
+    config["model"] = {
+        "name": model,
+        "options": {
+            "land_cover_types": ["open", "glacier"],
+            "land_cover_names": ["ground", "glacier"],
+            "snow_melt_process": "melt:degree_day",
+            **options,
+        },
+    }
+    config["parameters"] = dict(GR_GLACIER_PARAMETERS)
+    if model == "gr6j":
+        config["parameters"].update({"X5": 0.0, "X6": 5})
+    return config
+
+
+@needs_catchment_packages
+@pytest.mark.parametrize(
+    "model, options",
+    [
+        ("gr4j", {}),
+        ("gr4j", {"lumped_runoff": True}),
+        ("gr4j", {"discrete": False}),
+        ("gr6j", {}),
+    ],
+)
+def test_gr_models_with_a_glacier(tmp_path, model, options):
+    """GR4J/GR6J take a glacier cover (GSM): its water bypasses the GR stores."""
+    config = gr_glacier_config(tmp_path, model, **options)
+    project = hb.load_project(config, base_dir=GLETSCH_DIR)
+
+    # The ice melt reservoirs exist, and the a_snow < a_ice constraint holds.
+    assert project.parameters.has("k_ice")
+    assert ["a_snow", "<", "a_ice"] in project.parameters.constraints
+    discharge = project.run()
+    assert np.all(discharge.to_numpy() >= 0)
+
+    # The glacier melt adds to the discharge of the same catchment without ice.
+    config = gr_glacier_config(tmp_path, model, **options)
+    config["parameters"]["a_ice"] = 20
+    more_melt = hb.load_project(config, base_dir=GLETSCH_DIR).run()
+    assert more_melt.sum() > discharge.sum()
+
+
+@needs_catchment_packages
+def test_gr_models_with_glacier_actions(tmp_path):
+    """The glacier evolution actions and processes work with GR4J too."""
+    config = gr_glacier_config(
+        tmp_path,
+        "gr4j",
+        glacier_infinite_storage=False,
+        snow_ice_transformation="transform:snow_ice_swat",
+    )
+    config["actions"] = {"snow_to_ice": True}
+    project = hb.load_project(config, base_dir=GLETSCH_DIR)
+    assert project.model.get_action_count() == 1
+    assert project.parameters.has("snow_ice_basal_acc_coeff")
+    discharge = project.run()
+    assert np.all(discharge.to_numpy() >= 0)
+
+
+def test_abstract_models_are_not_offered(tmp_path):
+    """The abstract HBV base is not a model name (HBV96 is)."""
+    config = minimal_config(tmp_path)
+    config["model"]["name"] = "hbv"
+    with pytest.raises(hb.ConfigurationError) as excinfo:
+        hb.load_project(config, base_dir=SITTER_DIR)
+    message = str(excinfo.value)
+    assert "unknown model 'hbv'" in message
+    assert "hbv96" in message
 
 
 @needs_catchment_packages

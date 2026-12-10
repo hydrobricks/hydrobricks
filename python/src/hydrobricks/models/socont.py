@@ -6,7 +6,6 @@ from typing import Any
 
 from hydrobricks._exceptions import ConfigurationError, ModelError
 from hydrobricks.models import Model
-from hydrobricks.modules.glacier import GlacierModule
 
 logger = logging.getLogger(__name__)
 
@@ -117,8 +116,8 @@ class Socont(Model):
         share 1 - (S/A)^2 of the input) or 'infiltration:hbv' (1 - (S/A)^beta_soil,
         the exponent calibrated; aliased ``beta_soil`` to keep it apart from the
         quick-flow ``beta``).
-    snow_melt_process : str
-        Snowmelt method (default: 'melt:degree_day').
+    snow_melt_process : str or None
+        Snowmelt method (default: 'melt:degree_day'); None for no snow.
     snow_ice_transformation : str or None
         Snow-to-ice transformation on the glacier (default: None).
     snow_redistribution : str or None
@@ -160,20 +159,11 @@ class Socont(Model):
         self.options["infiltration_process"] = "infiltration:socont"
         self.options["percolation_process"] = "percolation:constant"
         self.options["slow_outflow"] = "outflow:linear"
-        self.options["snow_melt_process"] = "melt:degree_day"
-        self.options["snow_rain_process"] = None
-        self.options["snow_ice_transformation"] = None
-        self.options["snow_redistribution"] = None
-        self.options["snow_sublimation_process"] = None
-        self.options["snow_water_retention_process"] = None
-        self.options["snow_refreezing_process"] = None
-        self.options["rain_to_snowpack"] = False
+        self._set_snow_defaults()
         self.options["interflow"] = False
         self.options["routing"] = None
-        self.options["glacier_infinite_storage"] = True
-        self.options["glacier_module"] = "gsm"
         self.options["preset"] = "hydrobricks"
-        self.allowed_land_cover_types = ["open", "glacier"]
+        self._set_glacier_defaults("gsm")
 
         self._apply_preset(kwargs)
         self._set_options(kwargs)
@@ -230,20 +220,7 @@ class Socont(Model):
             If surface runoff option is not recognized.
         """
         # Glacier-related bricks, delegated to the (pluggable) glacier module.
-        self._glacier_module = GlacierModule.get_module(self.options["glacier_module"])
-        glacier_names = [
-            cover_name
-            for cover_type, cover_name in zip(
-                self.land_cover_types, self.land_cover_names
-            )
-            if cover_type == "glacier"
-        ]
-        self._glacier_module.add_bricks(
-            self.structure,
-            glacier_names,
-            melt_process=self.options["snow_melt_process"],
-            options=self.options,
-        )
+        self._add_glacier_bricks(self.options["snow_melt_process"])
 
         # Infiltration and overflow on the soil (open areas) land cover. The cover
         # name follows the (single) non-glacier land cover, defaulting to 'open'; an
@@ -393,22 +370,6 @@ class Socont(Model):
                 "processes": {"routing": {"kind": routing, "target": "outlet"}},
             }
 
-    def _define_structure_variants(
-        self,
-    ) -> list[tuple[list[str], list[str], dict[str, Any]]]:
-        """Make the glacier-free structure the base, adding a with-glacier variant.
-
-        When glaciers are present, the primary (base) structure is glacier-free, so
-        units with no glacier carry no glacier land-cover brick at all (instead of a
-        zero-area one); a with-glacier variant is used by glacier units. The glacier
-        reservoirs are catchment-level, so they stay in the base (which builds the
-        sub-basin) and are shared by both variants. The split (and the glacier
-        formulation) is handled by the shared, pluggable glacier module.
-        """
-        return self._split_glacier_variants(
-            self.land_cover_names, self.land_cover_types, self.structure
-        )
-
     def _define_parameter_aliases(self) -> None:
         """
         Define parameter name aliases for the Socont model.
@@ -434,15 +395,7 @@ class Socont(Model):
         }
         # Glacier reservoir response factors (k_snow, k_ice) come from the glacier
         # module so the formulation stays self-contained and swappable.
-        glacier_names = [
-            name
-            for name, cover_type in zip(self.land_cover_names, self.land_cover_types)
-            if cover_type == "glacier"
-        ]
-        if self._glacier_module is not None:
-            self.parameter_aliases.update(
-                self._glacier_module.parameter_aliases(glacier_names)
-            )
+        self._add_glacier_parameter_aliases()
 
     def _define_parameter_constraints(self) -> None:
         """

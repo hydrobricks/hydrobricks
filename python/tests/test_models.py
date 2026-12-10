@@ -1012,3 +1012,62 @@ def test_eval_with_period(tmp_path):
         socont.eval("nse", sim, warmup=10, period=period)
     with pytest.raises(hb.ConfigurationError):
         socont.eval("nse", sim, period=("2019-01-01", "2020-02-20"))
+
+
+# ---------------------------------------------------------------------------
+# Shared snow options
+# ---------------------------------------------------------------------------
+
+_SNOW_MODELS = [models.Socont, models.HBV96, models.PrevahUniBE, models.GR4J]
+_OPEN_GLACIER = dict(
+    land_cover_names=["open", "glacier"], land_cover_types=["open", "glacier"]
+)
+
+
+@pytest.mark.parametrize("model_class", _SNOW_MODELS + [models.GR6J])
+def test_models_declare_all_snow_options(model_class):
+    """Every model takes the same snow options, from the shared defaults."""
+    from hydrobricks.models.model import SNOW_DEFAULTS
+
+    assert set(SNOW_DEFAULTS) <= set(model_class().options)
+
+
+@pytest.mark.parametrize("model_class", _SNOW_MODELS)
+def test_no_snow_melt_process_means_no_snow(model_class):
+    kwargs = dict(snow_melt_process=None)
+    if model_class in (models.HBV96, models.PrevahUniBE):
+        # Their snow water retention, refreezing and rain routing need a snowpack.
+        kwargs.update(
+            snow_water_retention_process=None,
+            snow_refreezing_process=None,
+            rain_to_snowpack=False,
+        )
+    model = model_class(**kwargs)
+    assert not any(key.endswith("_snowpack") for key in model.structure)
+    structure = model.settings.get_structure()
+    assert "snowpack" not in str(structure)
+
+
+@pytest.mark.parametrize("model_class", _SNOW_MODELS)
+def test_glacier_without_snow_raises(model_class):
+    kwargs = dict(snow_melt_process=None, **_OPEN_GLACIER)
+    if model_class in (models.HBV96, models.PrevahUniBE):
+        kwargs.update(
+            snow_water_retention_process=None,
+            snow_refreezing_process=None,
+            rain_to_snowpack=False,
+        )
+    with pytest.raises(hb.ConfigurationError, match="needs a snow melt process"):
+        model_class(**kwargs)
+
+
+def test_degree_day_refreezing_accepts_seasonal_degree_day_melt():
+    """refreeze:degree_day pairs with any degree-day melt (as the C++ core checks)."""
+    model = models.HBV96(snow_melt_process="melt:degree_day_seasonal")
+    assert model.options["snow_refreezing_process"] == "refreeze:degree_day"
+
+
+def test_set_snow_defaults_rejects_unknown_options():
+    model = models.Socont()
+    with pytest.raises(ValueError):
+        model._set_snow_defaults(snow_melt="melt:degree_day")

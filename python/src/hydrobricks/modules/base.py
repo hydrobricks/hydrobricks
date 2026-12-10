@@ -64,10 +64,31 @@ class Module(ABC):
             If the name is not registered in this category (or an instance of another
             category is given).
         """
+        cls.check_module(module)
         if isinstance(module, cls):
             return module
+        return cls._registry[module]()
+
+    @classmethod
+    def check_module(cls, module: str | Module) -> None:
+        """Check that a module name or instance is valid, without creating it.
+
+        Parameters
+        ----------
+        module
+            Either a registered module name (e.g. ``'gsm'``) or a module instance of
+            this category.
+
+        Raises
+        ------
+        ConfigurationError
+            If the name is not registered in this category (or an instance of another
+            category is given).
+        """
+        if isinstance(module, cls):
+            return
         if isinstance(module, str) and module in cls._registry:
-            return cls._registry[module]()
+            return
 
         available = ", ".join(sorted(cls._registry))
         raise ConfigurationError(

@@ -225,6 +225,7 @@ use the Python API, starting from the objects returned by
 from __future__ import annotations
 
 import difflib
+import inspect
 import logging
 import numbers
 import re
@@ -274,10 +275,12 @@ def _model_registry() -> dict[str, type[Model]]:
     registry = {}
     for attr in models.__all__:
         obj = getattr(models, attr)
+        # Abstract bases (e.g. HBV, refined by HBV96) cannot be instantiated.
         if (
             isinstance(obj, type)
             and issubclass(obj, Model)
             and obj is not Model
+            and not inspect.isabstract(obj)
             and getattr(obj, "registrable", True)
         ):
             registry[attr.lower()] = obj

@@ -370,6 +370,96 @@ def test_simulated_rescales_the_basin_normalized_ice_melt():
     assert obs.simulated(model)[0] == pytest.approx(expected, rel=1e-9)
 
 
+@pytest.mark.parametrize("mechanism", ["action", "process"])
+def test_snow_to_ice_transformation_is_not_a_loss(glacier_run, mechanism):
+    """Snow turned into ice stays on the glacier and must not lower the balance.
+
+    With a finite ice storage and no glacier evolution, the surface balance equals
+    the change of the glacier water stock ``Δ(snow + ice)`` exactly. The snow→ice
+    transfer empties the snowpack into the ice, so it has to be added back to the
+    flux-based balance (``ΔS − Σ M_ice``), for both the action (whole snowpack moved
+    on a fixed date) and the continuous transformation process.
+    """
+    _, _, forcing, catchment = glacier_run
+
+    kwargs = {}
+    if mechanism == "process":
+        kwargs["snow_ice_transformation"] = "transform:snow_ice_constant"
+    model = models.Socont(
+        soil_storage_nb=2,
+        surface_runoff="linear_storage",
+        record_all=True,
+        land_cover_types=["open", "glacier"],
+        land_cover_names=["open", "glacier"],
+        glacier_infinite_storage=False,
+        **kwargs,
+    )
+    run_params = model.generate_parameters()
+    run_params.set_values(
+        {
+            "A": 458,
+            "a_snow": 4,
+            "a_ice": 8,
+            "k_snow": 0.1,
+            "k_slow_1": 0.9,
+            "k_slow_2": 0.8,
+            "k_quick": 1,
+            "percol": 9.8,
+            "k_ice": 0.5,
+        }
+    )
+    if mechanism == "process":
+        run_params.set_values({"snow_ice_rate": 2.0})
+
+    work_dir = Path(tempfile.gettempdir()) / f"hb_mbs2i_{uuid.uuid4().hex}"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    model.setup(
+        spatial_structure=catchment.hydro_units,
+        output_path=str(work_dir),
+        start_date=START_DATE,
+        end_date=END_DATE,
+    )
+    if mechanism == "action":
+        # Default date (September 30): the last day of the hydrological year.
+        model.add_action(hb.actions.ActionGlacierSnowToIceTransformation())
+    model.run(parameters=run_params, forcing=forcing)
+
+    obs = GlacierMassBalanceObservations()
+    obs.targets = [
+        {
+            "t0": pd.Timestamp(f"{year}-10-01"),
+            "t1": pd.Timestamp(f"{year + 1}-09-30"),
+            "value": 0.0,
+            "balance_type": "annual",
+            "band_lo": None,
+            "band_hi": None,
+        }
+        for year in (2014, 2015, 2016, 2017)
+    ]
+    simulated = obs.simulated(model)
+
+    # Reference: change of the glacier water stock, area-weighted over the units.
+    snow = np.nan_to_num(
+        model.get_recorded_hydro_unit_values("glacier_snowpack:snow_content")
+    )
+    ice = np.nan_to_num(model.get_recorded_hydro_unit_values("glacier:ice_content"))
+    area = (
+        np.nan_to_num(model.get_recorded_hydro_unit_fractions("glacier"))
+        * model.get_recorded_hydro_unit_areas()[:, None]
+    )
+    time = model.get_recorded_time()
+    expected = []
+    for target in obs.targets:
+        i0, i1 = time.get_loc(target["t0"]), time.get_loc(target["t1"])
+        stock_change = (snow[:, i1] + ice[:, i1]) - (snow[:, i0] + ice[:, i0])
+        weight = area[:, i0]
+        keep = weight > 0
+        expected.append(np.sum(stock_change[keep] * weight[keep]) / weight[keep].sum())
+
+    assert np.all(np.isfinite(simulated))
+    np.testing.assert_allclose(simulated, expected, rtol=1e-6, atol=1e-6)
+
+
 def test_per_band_mass_balance_runs(glacier_run):
     model, _, _, _ = glacier_run
     obs = GlacierMassBalanceObservations.from_glamos(

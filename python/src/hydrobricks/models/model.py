@@ -121,6 +121,9 @@ class Model(ABC):
             "land_cover_names",
         }
         self._is_initialized: bool = False
+        # The actions added to the model, in order (read by the evaluation layer,
+        # e.g. the glacier mass balance needs the snow-to-ice transformation dates).
+        self.actions: list[Action] = []
 
         # Default options
         self.options: dict[str, Any] = dict()
@@ -546,6 +549,7 @@ class Model(ABC):
                 f"The action {action.name} could not be added to the model: its "
                 f"initialization failed (see the logged error for the reason)."
             )
+        self.actions.append(action)
 
         return True
 

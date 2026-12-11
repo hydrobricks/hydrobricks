@@ -146,6 +146,20 @@ def test_cli_run_with_parameter_sets(tmp_path, capsys):
     assert (ensemble_dir / "quantiles.csv").is_file()
 
 
+def test_cli_run_parameter_sets_on_workers(tmp_path, capsys):
+    project_file = write_project_file(tmp_path)
+    sets_file = tmp_path / "sets.csv"
+    sets_file.write_text(
+        "set_id,a_snow,A\n0,2.5,180\n1,4.5,320\n2,3.5,250\n", encoding="utf-8"
+    )
+    args = ["run", str(project_file), "--parameter-sets", str(sets_file)]
+
+    assert main([*args, "--workers", "2"]) == 0
+    assert "3 parameter set(s) run, 0 skipped" in capsys.readouterr().out
+    assert main([*args, "--workers", "0"]) == 2
+    assert "--workers must be 1 or more" in capsys.readouterr().err
+
+
 def test_cli_run_ensemble_without_a_section(tmp_path, capsys):
     project_file = write_project_file(tmp_path)
     assert main(["run", str(project_file), "--ensemble"]) == 2

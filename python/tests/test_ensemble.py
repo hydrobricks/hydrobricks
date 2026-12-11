@@ -393,6 +393,194 @@ def test_run_ensemble_respatializes_a_forcing_parameter(tmp_path):
 
 
 # --------------------------------------------------------------------------- #
+# run_ensemble on several workers
+# --------------------------------------------------------------------------- #
+def _project_factory(config):
+    """A setup_factory building independent copies of a test project."""
+
+    def factory():
+        copy = hb.load_project(config, base_dir=SITTER_DIR)
+        return copy.model, copy.parameters, copy.forcing
+
+    return factory
+
+
+def _run_both_ways(config, sets, **kwargs):
+    """The same ensemble run sequentially, then on three workers."""
+    runs = []
+    for workers in (1, 3):
+        project = hb.load_project(config, base_dir=SITTER_DIR)
+        runs.append(
+            run_ensemble(
+                project.model,
+                project.parameters,
+                sets,
+                forcing=project.forcing,
+                observations=project.observations,
+                periods=project.periods,
+                metrics=["nse", "kge_2012"],
+                workers=workers,
+                setup_factory=_project_factory(config),
+                **kwargs,
+            )
+        )
+    return runs
+
+
+def test_run_ensemble_on_workers_matches_the_sequential_run(tmp_path):
+    """Threads change the speed, never the result: same series, same scores,
+    same order, same skipped sets."""
+    config = minimal_config(tmp_path)
+    sets = hb.ParameterEnsemble(
+        pd.DataFrame(
+            {
+                "a_snow": [2.0, 3.0, 1e9, 5.0, 6.0, 7.0, 4.0],
+                "A": [150.0, 200.0, 250.0, 300.0, 350.0, 400.0, 450.0],
+            }
+        )
+    )
+    sequential, threaded = _run_both_ways(config, sets, check=False)
+
+    assert list(threaded.discharge.columns) == [0, 1, 3, 4, 5, 6]
+    pd.testing.assert_frame_equal(threaded.discharge, sequential.discharge)
+    pd.testing.assert_frame_equal(threaded.scores, sequential.scores)
+    pd.testing.assert_frame_equal(threaded.skipped, sequential.skipped)
+    assert threaded.skipped["set_id"].tolist() == [2]
+    pd.testing.assert_frame_equal(threaded.ensemble.table, sequential.ensemble.table)
+
+
+def test_run_ensemble_on_workers_respatializes_in_each_worker(tmp_path):
+    """Each worker replays its own forcing for a forcing parameter."""
+    config = minimal_config(tmp_path)
+    config["forcing"]["precipitation"] = {"correction_factor": "param:p_factor"}
+    config["data_parameters"] = {"p_factor": {"value": 1.0, "min": 0.5, "max": 1.5}}
+    sets = hb.ParameterEnsemble(
+        pd.DataFrame({"p_factor": [0.6, 1.4, 0.8, 1.2, 1.0], "a_snow": [3.0] * 5})
+    )
+    sequential, threaded = _run_both_ways(config, sets)
+    pd.testing.assert_frame_equal(threaded.discharge, sequential.discharge)
+    assert threaded.discharge[1].sum() > threaded.discharge[0].sum() * 1.5
+
+
+def test_run_ensemble_workers_keep_the_reference_values(tmp_path):
+    """The parameters left out of the sets take the caller's current values in
+    every worker, not the ones the factory loads from the file."""
+    config = minimal_config(tmp_path)
+    sets = hb.ParameterEnsemble(pd.DataFrame({"a_snow": [2.0, 3.0, 4.0, 5.0]}))
+    runs = []
+    for workers in (1, 2):
+        project = hb.load_project(config, base_dir=SITTER_DIR)
+        project.parameters.set_values({"A": 400.0})  # e.g. after a calibration
+        runs.append(
+            run_ensemble(
+                project.model,
+                project.parameters,
+                sets,
+                forcing=project.forcing,
+                workers=workers,
+                setup_factory=_project_factory(config),
+            )
+        )
+        assert project.parameters.get("A") == 400.0
+    pd.testing.assert_frame_equal(runs[1].discharge, runs[0].discharge)
+
+
+def test_run_ensemble_reports_progress_from_every_worker(tmp_path):
+    config = minimal_config(tmp_path)
+    project = hb.load_project(config, base_dir=SITTER_DIR)
+    sets = hb.ParameterEnsemble(pd.DataFrame({"a_snow": [2.0, 3.0, 4.0, 5.0, 6.0]}))
+    done = []
+    run_ensemble(
+        project.model,
+        project.parameters,
+        sets,
+        forcing=project.forcing,
+        workers=2,
+        setup_factory=_project_factory(config),
+        on_done=lambda position, set_id, reason: done.append((position, reason)),
+    )
+    assert sorted(done) == [(i, None) for i in range(5)]
+
+
+def test_run_ensemble_stops_every_worker_on_a_failure(tmp_path):
+    """A failure outside a set (here in the progress callback) is not one bad
+    set: it stops the run and is raised."""
+    config = minimal_config(tmp_path)
+    project = hb.load_project(config, base_dir=SITTER_DIR)
+    sets = hb.ParameterEnsemble(pd.DataFrame({"a_snow": np.linspace(2, 6, 12)}))
+    calls = []
+
+    def on_done(position, set_id, reason):
+        calls.append(position)
+        raise RuntimeError("progress bar broke")
+
+    with pytest.raises(RuntimeError, match="progress bar broke"):
+        run_ensemble(
+            project.model,
+            project.parameters,
+            sets,
+            forcing=project.forcing,
+            workers=2,
+            setup_factory=_project_factory(config),
+            on_done=on_done,
+        )
+    assert len(calls) <= 2  # each worker stops after its own failure
+    assert project.parameters.get("a_snow") == PARAMETERS["a_snow"]
+
+
+def test_run_ensemble_workers_arguments(tmp_path):
+    config = minimal_config(tmp_path)
+    project = hb.load_project(config, base_dir=SITTER_DIR)
+    sets = hb.ParameterEnsemble(pd.DataFrame({"a_snow": [2.0, 3.0]}))
+    args = (project.model, project.parameters, sets)
+
+    with pytest.raises(hb.ConfigurationError) as excinfo:
+        run_ensemble(*args, forcing=project.forcing, workers=2)
+    assert "pass setup_factory=" in str(excinfo.value)
+
+    for workers in (0, -1, 1.5, True):
+        with pytest.raises(hb.ConfigurationError) as excinfo:
+            run_ensemble(*args, forcing=project.forcing, workers=workers)
+        assert "workers must be a positive integer" in str(excinfo.value)
+
+    with pytest.raises(hb.ConfigurationError) as excinfo:
+        run_ensemble(
+            *args, forcing=project.forcing, workers=2, setup_factory=lambda: None
+        )
+    assert "(model, parameters, forcing) triple" in str(excinfo.value)
+
+    other = hb.models.Socont(soil_storage_nb=1).generate_parameters()
+    with pytest.raises(hb.ConfigurationError) as excinfo:
+        run_ensemble(
+            *args,
+            forcing=project.forcing,
+            workers=2,
+            setup_factory=lambda: (project.model, other, None),
+        )
+    assert "does not hold the same parameters" in str(excinfo.value)
+
+
+def test_project_runs_the_ensemble_on_workers(tmp_path):
+    sets_file = tmp_path / "sets.csv"
+    sets_file.write_text(
+        "set_id,a_snow,A\n0,2.5,180\n1,4.5,320\n2,3.5,250\n", encoding="utf-8"
+    )
+    config = minimal_config(tmp_path)
+    config["ensemble"] = {"file": str(sets_file), "metrics": ["nse"], "workers": 3}
+    project = hb.load_project(config, base_dir=SITTER_DIR)
+    assert project.ensemble["workers"] == 3
+    threaded = project.run_ensemble(save=False)
+    sequential = project.run_ensemble(save=False, workers=1)
+    pd.testing.assert_frame_equal(threaded.discharge, sequential.discharge)
+    pd.testing.assert_frame_equal(threaded.scores, sequential.scores)
+
+    config["ensemble"]["workers"] = 0
+    with pytest.raises(hb.ConfigurationError) as excinfo:
+        hb.load_project(config, base_dir=SITTER_DIR)
+    assert "ensemble.workers: expected the number of sets" in str(excinfo.value)
+
+
+# --------------------------------------------------------------------------- #
 # From a calibration
 # --------------------------------------------------------------------------- #
 def test_from_sampler_selects_real_values_in_skill_space(tmp_path):

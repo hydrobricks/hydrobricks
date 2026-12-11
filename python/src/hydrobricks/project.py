@@ -86,6 +86,7 @@ simulation comes with a parameter uncertainty band (see
       file: parameter_sets.csv # written after the calibration, read back to run
       metrics: [kge_2012, nse] # scored per set, per period
       quantiles: [0.05, 0.5, 0.95]
+      workers: 4               # sets run at the same time (one model each)
 
 :meth:`Project.calibrate` then writes the retained sets to ``file`` (a plain
 CSV, one row per set) and :meth:`Project.run_ensemble` runs the model once per
@@ -720,6 +721,16 @@ class Project:
         """
         return self._ensemble_file()
 
+    def _worker_bundle(self) -> tuple:
+        """A new copy of the project for one more ensemble worker.
+
+        Built from the project file and set up over the full simulation span,
+        as a loaded project is (a model cannot run two sets at once, nor be set
+        up twice).
+        """
+        copy = load_project(self.config, base_dir=self.base_dir)
+        return copy.model, copy.parameters, copy.forcing
+
     def run_ensemble(
         self,
         sets: Any = None,
@@ -729,6 +740,7 @@ class Project:
         save: bool | None = None,
         keep_discharge: bool | None = None,
         on_done: Any = None,
+        workers: int | None = None,
     ) -> Any:
         """Run the model once per parameter set and return the ensemble run.
 
@@ -764,6 +776,13 @@ class Project:
         on_done
             Called with ``(position, set_id, reason or None)`` as each set
             finishes, for progress reporting.
+        workers
+            The number of sets run at the same time, in threads. Default: the
+            file's ``ensemble.workers`` (1). Every worker beyond the first runs
+            its own copy of the project, built from the project file and set up
+            over the full simulation span (one setup each, and one model in
+            memory each); the parameters left out of the sets keep the values
+            they have on :attr:`parameters`.
 
         Returns
         -------
@@ -805,6 +824,8 @@ class Project:
             keep_discharge = spec.get("keep_discharge", True)
         if quantiles is None:
             quantiles = spec.get("quantiles") or [0.05, 0.5, 0.95]
+        if workers is None:
+            workers = spec.get("workers", 1)
 
         run = _run_ensemble(
             self.model,
@@ -817,6 +838,8 @@ class Project:
             transform=transforms,
             keep_discharge=keep_discharge,
             on_done=on_done,
+            workers=workers,
+            setup_factory=self._worker_bundle,
         )
         if save:
             directory = (self.output_dir or Path()) / "ensemble"
@@ -2288,6 +2311,7 @@ def _validate_ensemble(config: dict, errors: list[str]) -> dict | None:
         "quantiles",
         "save",
         "keep_discharge",
+        "workers",
     }
     _check_keys(section, valid, "ensemble", errors)
 
@@ -2304,6 +2328,7 @@ def _validate_ensemble(config: dict, errors: list[str]) -> dict | None:
         "quantiles": [0.05, 0.5, 0.95],
         "save": True,
         "keep_discharge": True,
+        "workers": 1,
     }
 
     keep = section.get("keep")
@@ -2315,6 +2340,16 @@ def _validate_ensemble(config: dict, errors: list[str]) -> dict | None:
             )
         else:
             out["keep"] = int(keep)
+
+    workers = section.get("workers")
+    if workers is not None:
+        if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
+            errors.append(
+                f"ensemble.workers: expected the number of sets run at the same "
+                f"time (a positive integer), got {workers!r}."
+            )
+        else:
+            out["workers"] = int(workers)
 
     for key in ("threshold", "quantile", "dedup_tol"):
         value = section.get(key)

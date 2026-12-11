@@ -55,6 +55,8 @@ the optimizer-space values SPOTPY stores in its own database (see
 from __future__ import annotations
 
 import logging
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Sequence
@@ -956,12 +958,22 @@ def run_ensemble(
     check: bool = True,
     dump_outputs: str | Path | None = None,
     on_done: Callable[[int, int, str | None], None] | None = None,
+    workers: int = 1,
+    setup_factory: Callable[[], tuple] | None = None,
 ) -> EnsembleRun:
     """Run a model once per parameter set of an ensemble.
 
     The model is **not** set up again: it is reset between the runs, like during
     a calibration, so the N runs cost N simulations and nothing else. The
     parameter values of ``parameters`` are restored when the function returns.
+
+    With ``workers > 1`` the sets are shared out between threads, each running
+    its own model (the simulation itself releases the GIL, so the threads run
+    the models side by side). A model cannot run two sets at once, so the extra
+    ``workers - 1`` models come from ``setup_factory``; they are built one after
+    the other before any set runs. The result does not depend on ``workers``:
+    the sets are reported in the order of the ensemble whichever thread ran
+    them.
 
     Parameters
     ----------
@@ -1001,15 +1013,27 @@ def run_ensemble(
         set.
     on_done
         Called with ``(position, set_id, reason or None)`` as each set
-        finishes, for progress reporting.
+        finishes, for progress reporting. With several workers the calls come
+        from the worker threads (one at a time) and in the order the sets
+        finish.
+    workers
+        The number of sets run at the same time (default 1). Each worker holds
+        a full model in memory. Capped at the number of sets.
+    setup_factory
+        Required when ``workers > 1``: a callable taking no argument and
+        returning a new, independent ``(model, parameters, forcing)`` triple,
+        with the model set up exactly as ``model`` is (same structure, same
+        span). ``forcing`` may be ``None`` when the model already has its
+        forcing attached. The values of ``parameters`` are copied onto each
+        new parameter set, so the factory need not reproduce them. For a
+        project, :meth:`Project.run_ensemble
+        <hydrobricks.project.Project.run_ensemble>` provides it.
 
     Returns
     -------
     EnsembleRun
         The series, the scores and the sets that were skipped.
     """
-    from hydrobricks.periods import evaluate_periods
-
     ensemble = ParameterEnsemble.coerce(ensemble)
     if check:
         ensemble.check(parameters)
@@ -1020,6 +1044,8 @@ def run_ensemble(
             item_name="periods",
             reason="Missing periods",
         )
+    workers = _check_workers(workers, setup_factory)
+    workers = min(workers, len(ensemble))
 
     # A parameter that feeds the forcing spatialization changes the forcing
     # itself, so it must be replayed per set - exactly as during a calibration.
@@ -1027,82 +1053,265 @@ def run_ensemble(
         name for name in ensemble.parameter_names if parameters.is_for_forcing(name)
     ]
     respatialize = bool(forcing_parameters)
-    if respatialize and forcing is None:
-        raise ConfigurationError(
-            "The ensemble varies a forcing parameter, so the forcing must be "
-            "given to be spatialized again for every set.",
-            item_name="forcing",
-            reason="Missing forcing",
-        )
-    if forcing is not None:
-        if not forcing.is_initialized():
-            forcing.apply_operations(parameters)
-        if not respatialize:
-            # Attached once, then reused by every run (no copy per set).
-            model.set_forcing(forcing)
 
     # The caller's values are restored at the end: the ensemble is an analysis,
     # not a change of the project's parameters.
     saved = parameters.parameters["value"].copy()
     saved_allow_changing = list(parameters.allow_changing)
-    if respatialize:
-        # What tells the forcing which operations to replay (the ones whose
-        # correction factor is one of the parameters that vary here).
-        parameters.allow_changing = forcing_parameters
 
-    series: dict[int, np.ndarray] = {}
-    score_rows: dict[int, pd.Series] = {}
-    skipped: list[dict] = []
-    time: pd.DatetimeIndex | None = None
+    bundles = [_Bundle(model, parameters, forcing)]
+    for _ in range(workers - 1):
+        bundles.append(_Bundle.from_factory(setup_factory, parameters))
+    for bundle in bundles:
+        bundle.prepare(forcing_parameters)
 
+    context = _RunContext(
+        respatialize=respatialize,
+        observations=observations,
+        periods=periods,
+        metrics=metrics,
+        transform=transform if isinstance(transform, list) else [transform],
+        keep_discharge=keep_discharge,
+        dump_outputs=dump_outputs,
+    )
+    jobs = list(enumerate(zip(ensemble.set_ids, ensemble)))
     try:
-        for position, (set_id, values) in enumerate(zip(ensemble.set_ids, ensemble)):
-            reason = _apply_set(parameters, values)
-            if reason is None:
-                try:
-                    run_model_once(
-                        model,
-                        parameters,
-                        forcing if respatialize else None,
-                        respatialize=respatialize,
-                    )
-                except Exception as err:  # noqa: BLE001 - one bad set, not all
-                    reason = _error_reason(err)
-            if reason is not None:
-                logger.warning("Skipped parameter set %d: %s", set_id, reason)
-                skipped.append({SET_ID: set_id, "reason": reason})
+        if workers == 1:
+            results = {}
+            for position, (set_id, values) in jobs:
+                results[position] = context.run_set(bundles[0], set_id, values)
                 if on_done is not None:
-                    on_done(position, set_id, reason)
-                continue
-
-            if time is None:
-                time = pd.DatetimeIndex(model.get_recorded_time())
-            if keep_discharge:
-                series[set_id] = np.asarray(model.get_outlet_discharge(), dtype=float)
-            if observations is not None:
-                table = evaluate_periods(
-                    model,
-                    observations,
-                    periods,
-                    metrics=metrics,
-                    transform=transform if isinstance(transform, list) else [transform],
-                )
-                score_rows[set_id] = _flatten_scores(table)
-            if dump_outputs is not None:
-                target = Path(dump_outputs) / f"set_{set_id:04d}"
-                target.mkdir(parents=True, exist_ok=True)
-                model.dump_outputs(str(target))
-            if on_done is not None:
-                on_done(position, set_id, None)
+                    on_done(position, set_id, results[position].reason)
+        else:
+            results = _run_threaded(bundles, jobs, context, on_done)
     finally:
         parameters.parameters["value"] = saved
         parameters.allow_changing = saved_allow_changing
 
-    ran = [
-        set_id
-        for set_id in ensemble.set_ids
-        if set_id not in {entry[SET_ID] for entry in skipped}
-    ]
+    return _assemble(ensemble, jobs, results)
+
+
+def _check_workers(workers: Any, setup_factory: Callable | None) -> int:
+    """The number of workers, validated against the means to build them."""
+    if (
+        isinstance(workers, bool)
+        or not isinstance(workers, (int, np.integer))
+        or workers < 1
+    ):
+        raise ConfigurationError(
+            f"workers must be a positive integer, got {workers!r}.",
+            item_name="workers",
+            item_value=workers,
+            reason="Invalid number of workers",
+        )
+    if workers > 1 and setup_factory is None:
+        raise ConfigurationError(
+            "Running an ensemble on several workers needs one model per worker: "
+            "pass setup_factory= (a callable returning a new (model, parameters, "
+            "forcing) triple), or use Project.run_ensemble, which builds them.",
+            item_name="setup_factory",
+            reason="Missing setup factory",
+        )
+    return int(workers)
+
+
+@dataclass
+class _Bundle:
+    """One model with its own parameter set and forcing: what a worker runs."""
+
+    model: Any
+    parameters: Any
+    forcing: Any = None
+
+    @classmethod
+    def from_factory(cls, setup_factory: Callable, reference: Any) -> _Bundle:
+        """A worker's bundle, built by the factory and synced with the reference.
+
+        The parameter values are copied from the reference set so that every
+        parameter left out of the ensemble has the same value in every worker
+        (e.g. after a calibration changed them).
+        """
+        built = setup_factory()
+        if not isinstance(built, (tuple, list)) or len(built) != 3:
+            raise ConfigurationError(
+                "setup_factory must return a (model, parameters, forcing) triple.",
+                item_name="setup_factory",
+                reason="Invalid factory return value",
+            )
+        model, parameters, forcing = built
+        if model is None or parameters is None:
+            raise ConfigurationError(
+                "setup_factory returned no model or no parameter set.",
+                item_name="setup_factory",
+                reason="Invalid factory return value",
+            )
+        names = list(reference.parameters["name"])
+        if list(parameters.parameters["name"]) != names:
+            raise ConfigurationError(
+                "The parameter set built by setup_factory does not hold the same "
+                "parameters as the one given to run_ensemble; the factory must "
+                "build the same model.",
+                item_name="setup_factory",
+                reason="Mismatching parameter sets",
+            )
+        parameters.parameters["value"] = (
+            reference.parameters["value"].copy().set_axis(parameters.parameters.index)
+        )
+        return cls(model, parameters, forcing)
+
+    def prepare(self, forcing_parameters: list[str]) -> None:
+        """Attach the forcing and tell it which operations to replay per set."""
+        if forcing_parameters and self.forcing is None:
+            raise ConfigurationError(
+                "The ensemble varies a forcing parameter, so the forcing must be "
+                "given to be spatialized again for every set.",
+                item_name="forcing",
+                reason="Missing forcing",
+            )
+        if self.forcing is not None:
+            if not self.forcing.is_initialized():
+                self.forcing.apply_operations(self.parameters)
+            if not forcing_parameters:
+                # Attached once, then reused by every run (no copy per set).
+                self.model.set_forcing(self.forcing)
+        if forcing_parameters:
+            # What tells the forcing which operations to replay (the ones whose
+            # correction factor is one of the parameters that vary here).
+            self.parameters.allow_changing = list(forcing_parameters)
+
+
+@dataclass
+class _SetResult:
+    """What one parameter set produced (or why it could not run)."""
+
+    reason: str | None = None
+    time: Any = None
+    discharge: np.ndarray | None = None
+    scores: pd.Series | None = None
+
+
+# NetCDF-C is not thread-safe: the outputs of two workers are never written at
+# the same time.
+_DUMP_LOCK = threading.Lock()
+
+
+@dataclass
+class _RunContext:
+    """What every set is run and scored with, shared by all the workers."""
+
+    respatialize: bool
+    observations: Any
+    periods: Any
+    metrics: Sequence[str]
+    transform: list
+    keep_discharge: bool
+    dump_outputs: str | Path | None
+
+    def run_set(self, bundle: _Bundle, set_id: int, values: dict) -> _SetResult:
+        """Apply one set to a bundle, run it and score it."""
+        from hydrobricks.periods import evaluate_periods
+
+        reason = _apply_set(bundle.parameters, values)
+        if reason is None:
+            try:
+                run_model_once(
+                    bundle.model,
+                    bundle.parameters,
+                    bundle.forcing if self.respatialize else None,
+                    respatialize=self.respatialize,
+                )
+            except Exception as err:  # noqa: BLE001 - one bad set, not all
+                reason = _error_reason(err)
+        if reason is not None:
+            return _SetResult(reason=reason)
+
+        model = bundle.model
+        result = _SetResult(time=model.get_recorded_time())
+        if self.keep_discharge:
+            result.discharge = np.asarray(model.get_outlet_discharge(), dtype=float)
+        if self.observations is not None:
+            table = evaluate_periods(
+                model,
+                self.observations,
+                self.periods,
+                metrics=self.metrics,
+                transform=self.transform,
+            )
+            result.scores = _flatten_scores(table)
+        if self.dump_outputs is not None:
+            target = Path(self.dump_outputs) / f"set_{set_id:04d}"
+            target.mkdir(parents=True, exist_ok=True)
+            with _DUMP_LOCK:
+                model.dump_outputs(str(target))
+        return result
+
+
+def _run_threaded(
+    bundles: list[_Bundle],
+    jobs: list,
+    context: _RunContext,
+    on_done: Callable | None,
+) -> dict[int, _SetResult]:
+    """Share the sets out between one thread per bundle.
+
+    Each thread takes the next set as soon as it is free, so a slow set does not
+    hold the others back. A failure outside a set (e.g. in ``on_done``) stops
+    every thread and is raised once they have stopped.
+    """
+    pending = iter(jobs)
+    lock = threading.Lock()
+    stop = threading.Event()
+    results: dict[int, _SetResult] = {}
+
+    def work(bundle: _Bundle) -> None:
+        while not stop.is_set():
+            with lock:
+                job = next(pending, None)
+            if job is None:
+                return
+            position, (set_id, values) = job
+            try:
+                result = context.run_set(bundle, set_id, values)
+                with lock:
+                    results[position] = result
+                    if on_done is not None:
+                        on_done(position, set_id, result.reason)
+            except BaseException:
+                stop.set()
+                raise
+
+    with ThreadPoolExecutor(
+        max_workers=len(bundles), thread_name_prefix="hydrobricks-ensemble"
+    ) as pool:
+        futures = [pool.submit(work, bundle) for bundle in bundles]
+    for future in futures:
+        future.result()  # re-raises the first failure of that thread
+    return results
+
+
+def _assemble(
+    ensemble: ParameterEnsemble, jobs: list, results: dict[int, _SetResult]
+) -> EnsembleRun:
+    """The ensemble run, in the order of the ensemble whatever ran each set."""
+    series: dict[int, np.ndarray] = {}
+    score_rows: dict[int, pd.Series] = {}
+    skipped: list[dict] = []
+    time: pd.DatetimeIndex | None = None
+    ran = []
+    for position, (set_id, _) in jobs:
+        result = results[position]
+        if result.reason is not None:
+            logger.warning("Skipped parameter set %d: %s", set_id, result.reason)
+            skipped.append({SET_ID: set_id, "reason": result.reason})
+            continue
+        ran.append(set_id)
+        if time is None:
+            time = pd.DatetimeIndex(result.time)
+        if result.discharge is not None:
+            series[set_id] = result.discharge
+        if result.scores is not None:
+            score_rows[set_id] = result.scores
+
     if not ran:
         raise DataError(
             f"None of the {len(ensemble)} parameter sets could be run; see the "
@@ -1113,7 +1322,7 @@ def run_ensemble(
 
     table = ensemble.table[ensemble.table[SET_ID].isin(ran)]
     discharge = None
-    if keep_discharge and series:
+    if series:
         discharge = pd.DataFrame(series, index=time)
         discharge.columns.name = SET_ID
     scores = None

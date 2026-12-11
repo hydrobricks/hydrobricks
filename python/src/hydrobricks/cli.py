@@ -8,6 +8,7 @@ all::
     hydrobricks validate project.yaml
     hydrobricks run project.yaml
     hydrobricks run project.yaml --ensemble          # + the parameter ensemble
+    hydrobricks run project.yaml --ensemble --workers 8
 
     hydrobricks study list study.yaml       # the comparison matrix's jobs
     hydrobricks study run study.yaml <job>  # one job (parallelize per process)
@@ -100,6 +101,14 @@ def main(argv: list[str] | None = None) -> int:
         metavar="CSV",
         help="Run the parameter sets of this CSV file (implies --ensemble; "
         "overrides the file the 'ensemble' section declares).",
+    )
+    parser_run.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        metavar="N",
+        help="With --ensemble, run N parameter sets at once, each on its own "
+        "copy of the model (default: the section's 'workers', or 1).",
     )
 
     parser_study = subparsers.add_parser(
@@ -250,7 +259,10 @@ def _run_project_ensemble(project, args: argparse.Namespace) -> int:
 
     sets = args.parameter_sets
     print("\nRunning the parameter ensemble...")
-    run = project.run_ensemble(sets=sets)
+    if args.workers is not None and args.workers < 1:
+        print("\nError: --workers must be 1 or more.", file=sys.stderr)
+        return 2
+    run = project.run_ensemble(sets=sets, workers=args.workers)
     print(f"  {len(run)} parameter set(s) run, {len(run.skipped)} skipped.")
     print(f"  written to {project.output_dir / 'ensemble'}")
     if run.scores is not None:

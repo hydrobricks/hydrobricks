@@ -393,6 +393,132 @@ def test_run_ensemble_respatializes_a_forcing_parameter(tmp_path):
 
 
 # --------------------------------------------------------------------------- #
+# The band plot
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def plt():
+    """matplotlib with a non-interactive backend; figures closed afterwards."""
+    matplotlib = pytest.importorskip("matplotlib")
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as pyplot
+
+    yield pyplot
+    pyplot.close("all")
+
+
+def _scored_run(tmp_path, **kwargs):
+    project = hb.load_project(minimal_config(tmp_path), base_dir=SITTER_DIR)
+    sets = hb.ParameterEnsemble(
+        pd.DataFrame(
+            {
+                "score": [0.6, 0.8, 0.7],
+                "a_snow": [2.0, 4.0, 6.0],
+                "A": [150.0, 250.0, 350.0],
+            }
+        ),
+        name="sitter",
+    )
+    run = run_ensemble(
+        project.model,
+        project.parameters,
+        sets,
+        forcing=project.forcing,
+        **kwargs,
+    )
+    return project, run
+
+
+def test_plot_draws_the_band_the_median_the_best_set_and_the_observations(
+    tmp_path, plt
+):
+    project, run = _scored_run(tmp_path)
+    ax = run.plot(
+        observations=project.observations,
+        period="validation",
+        periods=project.periods,
+        path=tmp_path / "figures" / "band.png",
+    )
+    labels = [text.get_text() for text in ax.get_legend().get_texts()]
+    assert labels[0] == "5-95 % band (3 sets)"
+    assert "median" in labels
+    assert "best set (1)" in labels  # the highest selection score
+    observed = [label for label in labels if label.startswith("observed")]
+    assert len(observed) == 1 and "% inside the band" in observed[0]
+    assert ax.get_title() == "sitter - validation"
+    assert (tmp_path / "figures" / "band.png").stat().st_size > 0
+
+    # The window is the validation period, and the figure counts the same
+    # share of observations as coverage() does.
+    days = [line for line in ax.get_lines() if line.get_label() == "median"][0]
+    assert len(days.get_xdata()) == 184
+    share = run.coverage(project.observations, project.periods).loc[
+        "validation", "coverage"
+    ]
+    assert f"({100 * share:.0f} % inside the band)" in observed[0]
+
+
+def test_plot_windows_and_options(tmp_path, plt):
+    project, run = _scored_run(tmp_path)
+
+    ax = run.plot(period=("1981-03-01", "1981-03-31"), log=True, best=False)
+    assert ax.get_yscale() == "log"
+    assert ax.get_title() == "sitter - 1981-03-01 to 1981-03-31"
+    labels = [text.get_text() for text in ax.get_legend().get_texts()]
+    assert labels == ["5-95 % band (3 sets)", "median"]
+
+    _, existing = plt.subplots()
+    assert run.plot(ax=existing, lower=0.25, upper=0.75, median=False) is existing
+
+    with pytest.raises(hb.ConfigurationError) as excinfo:
+        run.plot(period="validation")
+    assert "pass periods=" in str(excinfo.value)
+    with pytest.raises(hb.ConfigurationError) as excinfo:
+        run.plot(period="spring", periods=project.periods)
+    assert "Declared periods: calibration, validation" in str(excinfo.value)
+    with pytest.raises(hb.ConfigurationError) as excinfo:
+        run.plot(lower=0.9, upper=0.1)
+    assert "0 <= lower < upper <= 1" in str(excinfo.value)
+    with pytest.raises(hb.DataError) as excinfo:
+        run.plot(period=("1990-01-01", "1990-12-31"))
+    assert "no time step" in str(excinfo.value)
+
+
+def test_plot_without_a_single_score_skips_the_best_set(tmp_path, plt):
+    project = hb.load_project(minimal_config(tmp_path), base_dir=SITTER_DIR)
+    sets = hb.ParameterEnsemble(pd.DataFrame({"a_snow": [2.0, 4.0]}))
+    run = run_ensemble(project.model, project.parameters, sets, forcing=project.forcing)
+    labels = [t.get_text() for t in run.plot().get_legend().get_texts()]
+    assert not any(label.startswith("best set") for label in labels)
+
+
+def test_plot_needs_the_series(tmp_path, plt):
+    _, run = _scored_run(tmp_path, keep_discharge=False)
+    with pytest.raises(hb.DataError) as excinfo:
+        run.plot()
+    assert "keep_discharge=True" in str(excinfo.value)
+
+
+def test_project_plots_the_band_per_period(tmp_path, plt):
+    sets_file = tmp_path / "sets.csv"
+    sets_file.write_text("set_id,a_snow,A\n0,2.5,180\n1,4.5,320\n", encoding="utf-8")
+    config = minimal_config(tmp_path)
+    config["ensemble"] = {"file": str(sets_file), "metrics": ["nse"], "plot": True}
+    project = hb.load_project(config, base_dir=SITTER_DIR)
+    project.run_ensemble()
+    out = Path(project.output_dir) / "ensemble"
+    assert sorted(p.name for p in out.glob("band_*.png")) == [
+        "band_calibration.png",
+        "band_validation.png",
+    ]
+    assert plt.get_fignums() == []  # the figures are closed once written
+
+    config["ensemble"]["plot"] = "yes"
+    with pytest.raises(hb.ConfigurationError) as excinfo:
+        hb.load_project(config, base_dir=SITTER_DIR)
+    assert "ensemble.plot" in str(excinfo.value)
+
+
+# --------------------------------------------------------------------------- #
 # run_ensemble on several workers
 # --------------------------------------------------------------------------- #
 def _project_factory(config):

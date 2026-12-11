@@ -160,6 +160,19 @@ def test_cli_run_parameter_sets_on_workers(tmp_path, capsys):
     assert "--workers must be 1 or more" in capsys.readouterr().err
 
 
+def test_cli_run_parameter_sets_with_plot(tmp_path, capsys):
+    matplotlib = pytest.importorskip("matplotlib")
+    matplotlib.use("Agg")
+    project_file = write_project_file(tmp_path)
+    sets_file = tmp_path / "sets.csv"
+    sets_file.write_text("set_id,a_snow,A\n0,2.5,180\n1,4.5,320\n", encoding="utf-8")
+    args = ["run", str(project_file), "--parameter-sets", str(sets_file), "--plot"]
+
+    assert main(args) == 0
+    assert "band figures: band_" in capsys.readouterr().out
+    assert list((tmp_path / "output" / "ensemble").glob("band_*.png"))
+
+
 def test_cli_run_ensemble_without_a_section(tmp_path, capsys):
     project_file = write_project_file(tmp_path)
     assert main(["run", str(project_file), "--ensemble"]) == 2

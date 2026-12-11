@@ -87,6 +87,7 @@ simulation comes with a parameter uncertainty band (see
       metrics: [kge_2012, nse] # scored per set, per period
       quantiles: [0.05, 0.5, 0.95]
       workers: 4               # sets run at the same time (one model each)
+      plot: true               # band_<period>.png, needs matplotlib
 
 :meth:`Project.calibrate` then writes the retained sets to ``file`` (a plain
 CSV, one row per set) and :meth:`Project.run_ensemble` runs the model once per
@@ -741,6 +742,7 @@ class Project:
         keep_discharge: bool | None = None,
         on_done: Any = None,
         workers: int | None = None,
+        plot: bool | None = None,
     ) -> Any:
         """Run the model once per parameter set and return the ensemble run.
 
@@ -783,6 +785,11 @@ class Project:
             over the full simulation span (one setup each, and one model in
             memory each); the parameters left out of the sets keep the values
             they have on :attr:`parameters`.
+        plot
+            Whether to also draw the band against the observations, one figure
+            per declared period (``band_calibration.png``, ...), next to the
+            other outputs (so only with ``save``). Default: the file's
+            ``ensemble.plot`` (false). Needs matplotlib.
 
         Returns
         -------
@@ -826,6 +833,8 @@ class Project:
             quantiles = spec.get("quantiles") or [0.05, 0.5, 0.95]
         if workers is None:
             workers = spec.get("workers", 1)
+        if plot is None:
+            plot = spec.get("plot", False)
 
         run = _run_ensemble(
             self.model,
@@ -848,7 +857,38 @@ class Project:
                 run.quantiles(quantiles).to_csv(
                     directory / "quantiles.csv", index_label="date"
                 )
+            if plot and run.discharge is not None:
+                self._plot_ensemble(run, directory, quantiles)
         return run
+
+    def _plot_ensemble(self, run: Any, directory: Path, quantiles: list) -> None:
+        """Draw the band on every declared period, one PNG file each.
+
+        The band spans the outermost of the requested quantiles. The whole
+        simulation is only drawn when no other period is declared: decades of
+        daily values make an unreadable figure.
+        """
+        from hydrobricks._optional import plt
+
+        names = [
+            name for name in self.periods.defined_periods() if name != "simulation"
+        ] or ["simulation"]
+        label = Path(self.output_dir).name if self.output_dir else None
+        lower, upper = min(quantiles), max(quantiles)
+        if lower == upper:
+            lower, upper = 0.05, 0.95
+        for name in names:
+            ax = run.plot(
+                observations=self.observations,
+                period=name,
+                periods=self.periods,
+                lower=lower,
+                upper=upper,
+                path=directory / f"band_{name}.png",
+                # The output folder names the run (the job id in a study).
+                title=f"{label} - {name}" if label else None,
+            )
+            plt.close(ax.figure)
 
 
 def load_project(
@@ -2312,6 +2352,7 @@ def _validate_ensemble(config: dict, errors: list[str]) -> dict | None:
         "save",
         "keep_discharge",
         "workers",
+        "plot",
     }
     _check_keys(section, valid, "ensemble", errors)
 
@@ -2329,6 +2370,7 @@ def _validate_ensemble(config: dict, errors: list[str]) -> dict | None:
         "save": True,
         "keep_discharge": True,
         "workers": 1,
+        "plot": False,
     }
 
     keep = section.get("keep")
@@ -2375,7 +2417,7 @@ def _validate_ensemble(config: dict, errors: list[str]) -> dict | None:
     if pareto is not None:
         out["pareto"] = pareto
 
-    for key in ("save", "keep_discharge"):
+    for key in ("save", "keep_discharge", "plot"):
         value = _get_bool(section, key, "ensemble", errors)
         if value is not None:
             out[key] = value

@@ -864,6 +864,158 @@ class EnsembleRun:
             }
         return pd.DataFrame.from_dict(rows, orient="index")
 
+    def plot(
+        self,
+        observations: DischargeObservations | None = None,
+        period: Any = None,
+        periods: Periods | None = None,
+        lower: float = 0.05,
+        upper: float = 0.95,
+        median: bool = True,
+        best: bool = True,
+        log: bool = False,
+        ax: Any = None,
+        path: str | Path | None = None,
+        title: str | None = None,
+    ) -> Any:
+        """Plot the uncertainty band, with the observations it should contain.
+
+        The band spans the ``lower`` to ``upper`` quantiles of the discharge
+        across the sets. The median and the best set (the highest selection
+        score, when the sets carry a single one) are drawn over it, and the
+        observations on top, with the share of them inside the band in the
+        legend - the number :meth:`coverage` reports.
+
+        Parameters
+        ----------
+        observations
+            The observed discharge to draw (and to count inside the band).
+        period
+            The window to draw: a period name declared in ``periods`` (e.g.
+            ``'validation'``), a :class:`~hydrobricks.periods.Period` or a
+            ``(start, end)`` pair. Default: the whole simulation (a long span
+            of daily values is hard to read; prefer a period).
+        periods
+            The declared periods, to resolve a period name.
+        lower, upper
+            The quantiles bounding the band.
+        median
+            Draw the median of the sets.
+        best
+            Draw the set with the best selection score, when there is one.
+        log
+            Use a logarithmic discharge axis (to see the low flows).
+        ax
+            The matplotlib axes to draw on. Default: a new figure.
+        path
+            Save the figure to this file (format from the extension).
+        title
+            The title. Default: the ensemble name and the period.
+
+        Returns
+        -------
+        matplotlib.axes.Axes
+            The axes drawn on.
+        """
+        from hydrobricks._optional import plt
+        from hydrobricks.plotter import _check_matplotlib
+
+        _check_matplotlib("EnsembleRun.plot")
+        self._require_discharge("plot")
+        if not 0.0 <= lower < upper <= 1.0:
+            raise ConfigurationError(
+                f"The band needs 0 <= lower < upper <= 1, got {lower} and {upper}.",
+                item_name="lower, upper",
+                reason="Invalid band",
+            )
+
+        time = pd.DatetimeIndex(self.discharge.index)
+        window, label = _plot_window(time, period, periods)
+        discharge = self.discharge.loc[window]
+        dates = discharge.index
+        if not len(dates):
+            raise DataError(
+                f"The ensemble has no time step in the {label} period.",
+                data_type="discharge",
+                reason="Empty plotting window",
+            )
+        low = discharge.quantile(lower, axis=1)
+        high = discharge.quantile(upper, axis=1)
+
+        if ax is None:
+            _, ax = plt.subplots(figsize=(11, 4.5))
+        band_label = (
+            f"{100 * lower:g}-{100 * upper:g} % band ({discharge.shape[1]} sets)"
+        )
+        ax.fill_between(
+            dates,
+            low,
+            high,
+            color="tab:blue",
+            alpha=0.3,
+            linewidth=0,
+            label=band_label,
+        )
+        if median:
+            ax.plot(
+                dates,
+                discharge.median(axis=1),
+                color="tab:blue",
+                linewidth=1.0,
+                label="median",
+            )
+        best_id = self._best_set_id() if best else None
+        if best_id is not None:
+            ax.plot(
+                dates,
+                discharge[best_id],
+                color="tab:orange",
+                linewidth=1.0,
+                label=f"best set ({best_id})",
+            )
+        if observations is not None:
+            observed = pd.Series(
+                np.asarray(observations.data[0], dtype=float),
+                index=pd.DatetimeIndex(observations.time),
+            ).reindex(dates)
+            valid = observed.notna()
+            inside = (observed[valid] >= low[valid]) & (observed[valid] <= high[valid])
+            obs_label = "observed"
+            if valid.any():
+                obs_label += f" ({100 * inside.mean():.0f} % inside the band)"
+            ax.plot(dates, observed, color="black", linewidth=0.8, label=obs_label)
+
+        if log:
+            ax.set_yscale("log")
+        else:
+            ax.set_ylim(bottom=0)
+        ax.set_xlim(dates[0], dates[-1])
+        ax.set_ylabel("discharge (mm/day)")
+        if title is None:
+            title = f"{self.ensemble.name or 'Parameter ensemble'} - {label}"
+        # The legend sits in a row above the axes: inside, it would hide the
+        # peaks, which is where a band is usually judged.
+        ax.set_title(title, pad=24)
+        ax.legend(
+            loc="lower left",
+            bbox_to_anchor=(0.0, 1.0),
+            ncol=4,
+            frameon=False,
+            fontsize="small",
+        )
+        if path is not None:
+            path = Path(path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            ax.figure.savefig(path, dpi=150, bbox_inches="tight")
+        return ax
+
+    def _best_set_id(self) -> int | None:
+        """The set with the best single selection score, or None."""
+        scores = self.ensemble.scores
+        if not isinstance(scores, pd.Series) or scores.isna().all():
+            return None
+        return int(self.ensemble.table.loc[scores.idxmax(), SET_ID])
+
     def score_summary(self) -> pd.DataFrame:
         """The spread of the scores over the sets.
 
@@ -1089,6 +1241,30 @@ def run_ensemble(
         parameters.allow_changing = saved_allow_changing
 
     return _assemble(ensemble, jobs, results)
+
+
+def _plot_window(
+    time: pd.DatetimeIndex, period: Any, periods: Periods | None
+) -> tuple[np.ndarray, str]:
+    """The mask of the time steps to plot, and the label of the window."""
+    from hydrobricks.periods import Period
+
+    if period is None:
+        return np.ones(len(time), dtype=bool), "simulation"
+    if isinstance(period, str):
+        declared = periods.defined_periods() if periods is not None else {}
+        if period not in declared:
+            known = ", ".join(declared) or "none (pass periods=)"
+            raise ConfigurationError(
+                f"Unknown period '{period}'. Declared periods: {known}.",
+                item_name="period",
+                item_value=period,
+                reason="Unknown period name",
+            )
+        return declared[period].mask(time), period
+    span = Period.coerce(period)
+    start, end = span.bounds
+    return span.mask(time), f"{start} to {end}"
 
 
 def _check_workers(workers: Any, setup_factory: Callable | None) -> int:

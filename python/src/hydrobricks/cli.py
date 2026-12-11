@@ -8,7 +8,7 @@ all::
     hydrobricks validate project.yaml
     hydrobricks run project.yaml
     hydrobricks run project.yaml --ensemble          # + the parameter ensemble
-    hydrobricks run project.yaml --ensemble --workers 8
+    hydrobricks run project.yaml --ensemble --workers 8 --plot
 
     hydrobricks study list study.yaml       # the comparison matrix's jobs
     hydrobricks study run study.yaml <job>  # one job (parallelize per process)
@@ -109,6 +109,12 @@ def main(argv: list[str] | None = None) -> int:
         metavar="N",
         help="With --ensemble, run N parameter sets at once, each on its own "
         "copy of the model (default: the section's 'workers', or 1).",
+    )
+    parser_run.add_argument(
+        "--plot",
+        action="store_true",
+        help="With --ensemble, also draw the band against the observations, "
+        "one figure per period (<output>/ensemble/band_<period>.png).",
     )
 
     parser_study = subparsers.add_parser(
@@ -262,9 +268,14 @@ def _run_project_ensemble(project, args: argparse.Namespace) -> int:
     if args.workers is not None and args.workers < 1:
         print("\nError: --workers must be 1 or more.", file=sys.stderr)
         return 2
-    run = project.run_ensemble(sets=sets, workers=args.workers)
+    run = project.run_ensemble(
+        sets=sets, workers=args.workers, plot=True if args.plot else None
+    )
     print(f"  {len(run)} parameter set(s) run, {len(run.skipped)} skipped.")
     print(f"  written to {project.output_dir / 'ensemble'}")
+    figures = sorted((project.output_dir / "ensemble").glob("band_*.png"))
+    if args.plot and figures:
+        print(f"  band figures: {', '.join(f.name for f in figures)}")
     if run.scores is not None:
         print("\nScore spread over the parameter sets:")
         print(run.score_summary().to_string(float_format=lambda x: f"{x:.3f}"))

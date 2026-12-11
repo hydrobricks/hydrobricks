@@ -351,7 +351,37 @@ def _cmd_study(args: argparse.Namespace) -> int:
         print(f"\nScore band on the {args.period} period:")
         band = study.band(period=args.period)
         print(band.to_string(float_format=lambda x: f"{x:.3f}"))
+        _print_coverage(study, args.period)
     return 0
+
+
+def _print_coverage(study, period: str) -> None:
+    """The band coverage per job on one period, when the jobs recorded it."""
+    from hydrobricks._exceptions import ConfigurationError
+
+    try:
+        table = study.assess_coverage()
+    except ConfigurationError:
+        return  # ran without observations or series: nothing to report
+    table = table[table["period"] == period]
+    if table.empty:
+        return
+    lower, upper = table["lower"].iloc[0], table["upper"].iloc[0]
+    index = [d for d in study.dimensions if d in table.columns]
+    columns = [
+        "coverage",
+        "below",
+        "above",
+        "relative_width",
+        "coverage_high",
+        "coverage_low",
+    ]
+    print(
+        f"\nObservations inside the {100 * lower:g}-{100 * upper:g} % band on "
+        f"the {period} period (nominal {upper - lower:.2f}):"
+    )
+    print(table.set_index(index)[columns].to_string(float_format=lambda x: f"{x:.3f}"))
+    print(f"  {study.results_dir / 'ensemble_coverage.csv'}")
 
 
 def _run_all_jobs(study, args) -> int:

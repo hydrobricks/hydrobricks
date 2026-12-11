@@ -264,7 +264,9 @@ def test_cli_study_assess_ensemble(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "ensemble_scores.csv" in out
     assert "Score band on the validation period" in out
+    assert "inside the 5-95 % band on the validation period (nominal 0.90)" in out
     assert (tmp_path / "study" / "results" / "ensemble_scores.csv").exists()
+    assert (tmp_path / "study" / "results" / "ensemble_coverage.csv").exists()
 
 
 def test_cli_study_run_requires_job_or_all(tmp_path, capsys):

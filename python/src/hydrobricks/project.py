@@ -263,6 +263,7 @@ import inspect
 import logging
 import numbers
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -857,9 +858,39 @@ class Project:
                 run.quantiles(quantiles).to_csv(
                     directory / "quantiles.csv", index_label="date"
                 )
+            coverage = self.ensemble_coverage(run, quantiles)
+            if coverage is not None:
+                coverage.to_csv(directory / "coverage.csv", index_label="period")
             if plot and run.discharge is not None:
                 self._plot_ensemble(run, directory, quantiles)
         return run
+
+    def ensemble_coverage(
+        self, run: Any, quantiles: list[float] | None = None
+    ) -> pd.DataFrame | None:
+        """How well the band of an ensemble run holds the observations.
+
+        :meth:`EnsembleRun.coverage <hydrobricks.EnsembleRun.coverage>` on
+        every declared period, for the band spanning the outermost of the
+        ``quantiles`` (default: the file's ``ensemble.quantiles``, i.e. 5-95 %).
+        Written to ``<output>/ensemble/coverage.csv`` by :meth:`run_ensemble`.
+
+        Returns
+        -------
+        pandas.DataFrame or None
+            One row per period, plus the ``lower`` and ``upper`` quantiles of
+            the band; ``None`` without observations or without the series
+            (``keep_discharge: false``).
+        """
+        if self.observations is None or run.discharge is None:
+            return None
+        if quantiles is None:
+            quantiles = (self.ensemble or {}).get("quantiles") or [0.05, 0.95]
+        lower, upper = _band_edges(quantiles)
+        table = run.coverage(self.observations, self.periods, lower, upper)
+        table.insert(0, "upper", upper)
+        table.insert(0, "lower", lower)
+        return table
 
     def _plot_ensemble(self, run: Any, directory: Path, quantiles: list) -> None:
         """Draw the band on every declared period, one PNG file each.
@@ -874,9 +905,7 @@ class Project:
             name for name in self.periods.defined_periods() if name != "simulation"
         ] or ["simulation"]
         label = Path(self.output_dir).name if self.output_dir else None
-        lower, upper = min(quantiles), max(quantiles)
-        if lower == upper:
-            lower, upper = 0.05, 0.95
+        lower, upper = _band_edges(quantiles)
         for name in names:
             ax = run.plot(
                 observations=self.observations,
@@ -889,6 +918,14 @@ class Project:
                 title=f"{label} - {name}" if label else None,
             )
             plt.close(ax.figure)
+
+
+def _band_edges(quantiles: Sequence[float]) -> tuple[float, float]:
+    """The band of a list of quantiles: its outermost two (5-95 % without two)."""
+    lower, upper = min(quantiles), max(quantiles)
+    if lower == upper:
+        return 0.05, 0.95
+    return float(lower), float(upper)
 
 
 def load_project(

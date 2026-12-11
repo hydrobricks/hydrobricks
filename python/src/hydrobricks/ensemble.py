@@ -800,9 +800,15 @@ class EnsembleRun:
     ) -> pd.DataFrame:
         """How often the observed discharge falls inside the ensemble band.
 
-        The two numbers an uncertainty band is judged on: the share of the
+        The numbers an uncertainty band is judged on: the share of the
         observations it contains (the closer to its nominal ``upper - lower``
-        the better calibrated it is) and how wide it had to be to get there.
+        the better calibrated it is), on which side it misses, and how wide it
+        had to be to get there. A band built from the parameters alone ignores
+        the forcing, observation and structural errors, so it usually holds
+        well under its nominal share.
+
+        The observations are matched to the simulation by date; the days
+        without an observation (gaps, a record starting later) are left out.
 
         Parameters
         ----------
@@ -816,17 +822,31 @@ class EnsembleRun:
         Returns
         -------
         pandas.DataFrame
-            One row per period, with ``coverage`` (the fraction of observations
-            inside the band), ``band_width`` (its mean width, in the units of
-            the discharge) and ``n`` (the observations compared).
+            One row per period, with:
+
+            - ``coverage``: the share of the observations inside the band;
+            - ``below`` / ``above``: the share under it (the model too high)
+              and over it (the model too low);
+            - ``band_width``: its mean width, in the units of the discharge;
+            - ``relative_width``: that width over the mean observed discharge,
+              comparable between catchments;
+            - ``coverage_high`` / ``coverage_low``: the coverage of the high
+              flows (observations above their 90th percentile in the period)
+              and of the low flows (below their 10th), where a band usually
+              fails first;
+            - ``n``: the observations compared.
         """
         self._require_discharge("coverage")
-        band = self.quantiles((lower, upper))
-        low = band.iloc[:, 0].to_numpy()
-        high = band.iloc[:, 1].to_numpy()
+        if not 0.0 <= lower < upper <= 1.0:
+            raise ConfigurationError(
+                f"The band needs 0 <= lower < upper <= 1, got {lower} and {upper}.",
+                item_name="lower, upper",
+                reason="Invalid band",
+            )
         time = pd.DatetimeIndex(self.discharge.index)
-        obs_time = pd.DatetimeIndex(observations.time)
-        obs_values = np.asarray(observations.data[0], dtype=float)
+        low = self.discharge.quantile(lower, axis=1)
+        high = self.discharge.quantile(upper, axis=1)
+        observed = _observed_series(observations).reindex(time)
 
         spans = {"simulation": None}
         if periods is not None:
@@ -835,33 +855,10 @@ class EnsembleRun:
         rows = {}
         for name, period in spans.items():
             if period is None:
-                sim_mask = np.ones(len(time), dtype=bool)
-                obs_mask = np.isin(obs_time, time)
+                mask = np.ones(len(time), dtype=bool)
             else:
-                sim_mask = period.mask(time)
-                obs_mask = period.mask(obs_time)
-            obs_slice = obs_values[obs_mask]
-            low_slice, high_slice = low[sim_mask], high[sim_mask]
-            if len(obs_slice) != len(low_slice):
-                raise DataError(
-                    f"The observations cover {len(obs_slice)} days of the "
-                    f"{name} period but the ensemble covers {len(low_slice)}.",
-                    data_type="observations",
-                    reason="Observations do not cover the period",
-                )
-            valid = ~np.isnan(obs_slice)
-            inside = (obs_slice[valid] >= low_slice[valid]) & (
-                obs_slice[valid] <= high_slice[valid]
-            )
-            rows[name] = {
-                "coverage": float(inside.mean()) if valid.any() else np.nan,
-                "band_width": (
-                    float(np.mean(high_slice[valid] - low_slice[valid]))
-                    if valid.any()
-                    else np.nan
-                ),
-                "n": int(valid.sum()),
-            }
+                mask = period.mask(time)
+            rows[name] = _coverage_row(observed[mask], low[mask], high[mask])
         return pd.DataFrame.from_dict(rows, orient="index")
 
     def plot(
@@ -974,10 +971,7 @@ class EnsembleRun:
                 label=f"best set ({best_id})",
             )
         if observations is not None:
-            observed = pd.Series(
-                np.asarray(observations.data[0], dtype=float),
-                index=pd.DatetimeIndex(observations.time),
-            ).reindex(dates)
+            observed = _observed_series(observations).reindex(dates)
             valid = observed.notna()
             inside = (observed[valid] >= low[valid]) & (observed[valid] <= high[valid])
             obs_label = "observed"
@@ -1241,6 +1235,51 @@ def run_ensemble(
         parameters.allow_changing = saved_allow_changing
 
     return _assemble(ensemble, jobs, results)
+
+
+def _observed_series(observations: Any) -> pd.Series:
+    """The observed outlet discharge as a date-indexed series (one per date)."""
+    series = pd.Series(
+        np.asarray(observations.data[0], dtype=float),
+        index=pd.DatetimeIndex(observations.time),
+    )
+    return series[~series.index.duplicated()]
+
+
+def _coverage_row(observed: pd.Series, low: pd.Series, high: pd.Series) -> dict:
+    """The coverage figures of one window (see EnsembleRun.coverage)."""
+    valid = observed.notna().to_numpy()
+    obs = observed.to_numpy()[valid]
+    low = low.to_numpy()[valid]
+    high = high.to_numpy()[valid]
+    if not len(obs):
+        return {
+            "coverage": np.nan,
+            "below": np.nan,
+            "above": np.nan,
+            "band_width": np.nan,
+            "relative_width": np.nan,
+            "coverage_high": np.nan,
+            "coverage_low": np.nan,
+            "n": 0,
+        }
+    inside = (obs >= low) & (obs <= high)
+    width = float(np.mean(high - low))
+    mean_obs = float(np.mean(obs))
+    flows_high = obs > np.quantile(obs, 0.9)
+    flows_low = obs < np.quantile(obs, 0.1)
+    return {
+        "coverage": float(inside.mean()),
+        "below": float((obs < low).mean()),
+        "above": float((obs > high).mean()),
+        "band_width": width,
+        "relative_width": width / mean_obs if mean_obs > 0 else np.nan,
+        "coverage_high": (
+            float(inside[flows_high].mean()) if flows_high.any() else np.nan
+        ),
+        "coverage_low": float(inside[flows_low].mean()) if flows_low.any() else np.nan,
+        "n": int(len(obs)),
+    }
 
 
 def _plot_window(

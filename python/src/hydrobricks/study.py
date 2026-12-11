@@ -100,6 +100,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 import yaml
 
@@ -568,6 +569,48 @@ class Study:
         table.to_csv(self.results_dir / "ensemble_scores.csv", index=False)
         return table
 
+    def assess_coverage(self) -> pd.DataFrame:
+        """Aggregate how well the ensemble bands hold the observations.
+
+        One row per job and period, from the finished jobs that ran an
+        ensemble: the share of the observations inside the band
+        (``coverage``, against a nominal ``upper - lower``), on which side the
+        band misses (``below``, ``above``), its width (``band_width``,
+        ``relative_width``), the coverage of the high and low flows and the
+        number of observations (see :meth:`EnsembleRun.coverage
+        <hydrobricks.EnsembleRun.coverage>`). Written to
+        ``results/ensemble_coverage.csv``.
+
+        Returns
+        -------
+        pandas.DataFrame
+            One column per matrix dimension plus ``job_id``, ``period``,
+            ``lower``, ``upper`` and the coverage figures.
+
+        Raises
+        ------
+        ConfigurationError
+            If no finished job recorded the coverage of an ensemble (none ran
+            one, or they ran without observations or without the series).
+        """
+        rows = []
+        for file in sorted(self.results_dir.glob("*.json")):
+            record = json.loads(file.read_text(encoding="utf-8"))
+            for row in record.get("ensemble_coverage") or []:
+                rows.append({**record["values"], "job_id": record["job_id"], **row})
+        if not rows:
+            raise ConfigurationError(
+                f"No job of '{self.results_dir}' recorded the coverage of a "
+                "parameter ensemble. It needs an 'ensemble' section, "
+                "observations and the series (keep_discharge: true); jobs run "
+                "before the coverage was recorded need --force.",
+                item_name="ensemble",
+                reason="No ensemble coverage",
+            )
+        table = pd.DataFrame(rows)
+        table.to_csv(self.results_dir / "ensemble_coverage.csv", index=False)
+        return table
+
     def band(
         self,
         period: str = "validation",
@@ -708,6 +751,7 @@ def _run_job_ensemble(
 
     run = project.run_ensemble(metrics=metrics, transforms=transforms)
     long = run.scores_long() if run.scores is not None else None
+    coverage = project.ensemble_coverage(run)
     return {
         "ensemble": {
             "size": len(run),
@@ -715,7 +759,27 @@ def _run_job_ensemble(
             "file": str(project.parameter_sets_file),
         },
         "ensemble_scores": ([] if long is None else long.to_dict(orient="records")),
+        "ensemble_coverage": (
+            []
+            if coverage is None
+            else [
+                {"period": str(period), **_plain(row)}
+                for period, row in coverage.to_dict(orient="index").items()
+            ]
+        ),
     }
+
+
+def _plain(row: dict) -> dict:
+    """A record's numbers as JSON-ready floats and ints (NaN as None)."""
+    out = {}
+    for key, value in row.items():
+        if isinstance(value, (int, np.integer)) and not isinstance(value, bool):
+            out[key] = int(value)
+        else:
+            value = float(value)
+            out[key] = None if np.isnan(value) else value
+    return out
 
 
 def _init_worker() -> None:

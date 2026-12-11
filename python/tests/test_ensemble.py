@@ -302,6 +302,54 @@ def test_run_ensemble_runs_every_set_and_scores_them(tmp_path):
     assert project.parameters.get("a_snow") == PARAMETERS["a_snow"]
 
 
+class _Observations:
+    """The two attributes the ensemble reads from observations."""
+
+    def __init__(self, series):
+        self.time = series.index
+        self.data = [series.to_numpy()]
+
+
+def test_coverage_figures_and_alignment_by_date(tmp_path):
+    """Observations are matched by date: a record starting late, or with gaps,
+    is compared on the days it has, not offset or rejected."""
+    project = hb.load_project(minimal_config(tmp_path), base_dir=SITTER_DIR)
+    sets = hb.ParameterEnsemble(pd.DataFrame({"a_snow": [2.0, 4.0, 6.0]}))
+    run = run_ensemble(project.model, project.parameters, sets, forcing=project.forcing)
+    full = pd.Series(
+        project.observations.data[0], index=pd.DatetimeIndex(project.observations.time)
+    )
+    complete = run.coverage(project.observations, project.periods)
+    assert list(complete.columns) == [
+        "coverage",
+        "below",
+        "above",
+        "band_width",
+        "relative_width",
+        "coverage_high",
+        "coverage_low",
+        "n",
+    ]
+    shares = complete[["coverage", "below", "above"]].sum(axis=1)
+    assert np.allclose(shares, 1.0)
+    assert (complete["relative_width"] > 0).all()
+
+    # The record starts in April, with a gap in August: fewer days compared,
+    # the same verdict on each of them.
+    late = full["1981-04-01":].copy()
+    late["1981-08-01":"1981-08-10"] = np.nan
+    partial = run.coverage(_Observations(late), project.periods)
+    assert partial.loc["calibration", "n"] == 91
+    assert partial.loc["validation", "n"] == complete.loc["validation", "n"] - 10
+    window = full["1981-04-01":"1981-06-30"]
+    band = run.quantiles((0.05, 0.95)).loc[window.index]
+    inside = ((window >= band["q05"]) & (window <= band["q95"])).mean()
+    assert partial.loc["calibration", "coverage"] == pytest.approx(inside)
+
+    with pytest.raises(hb.ConfigurationError):
+        run.coverage(project.observations, lower=0.9, upper=0.1)
+
+
 def test_run_ensemble_restores_values_and_writes_everything(tmp_path):
     project = hb.load_project(minimal_config(tmp_path), base_dir=SITTER_DIR)
     sets = hb.ParameterEnsemble(pd.DataFrame({"a_snow": [2.0, 4.0]}))
@@ -796,6 +844,15 @@ def test_project_runs_the_sets_of_a_declared_file(tmp_path):
     assert (out / "scores.csv").is_file()
     band = pd.read_csv(out / "quantiles.csv")
     assert set(band.columns) == {"date", "q10", "q90", "mean"}
+    # The band is the outermost of the quantiles: 10-90 % here.
+    coverage = pd.read_csv(out / "coverage.csv", index_col="period")
+    assert list(coverage.index) == ["calibration", "validation", "simulation"]
+    assert (coverage["lower"] == 0.1).all() and (coverage["upper"] == 0.9).all()
+    assert coverage.loc["validation", "coverage"] == pytest.approx(
+        run.coverage(project.observations, project.periods, 0.1, 0.9).loc[
+            "validation", "coverage"
+        ]
+    )
 
 
 def test_project_without_ensemble_section_refuses_to_run_one(tmp_path):
@@ -922,6 +979,21 @@ def test_study_job_runs_its_parameter_ensemble(tmp_path):
     assert ("none", "nse", "q95") in band.columns
     assert (band[("none", "nse", "q05")] <= band[("none", "nse", "q95")]).all()
 
+    # The coverage of the band, per period, recorded and aggregated.
+    assert [row["period"] for row in record["ensemble_coverage"]] == [
+        "calibration",
+        "validation",
+        "simulation",
+    ]
+    coverage = study.assess_coverage()
+    assert (study.results_dir / "ensemble_coverage.csv").is_file()
+    assert list(coverage.columns[:4]) == ["objective", "job_id", "period", "lower"]
+    assert {"coverage", "below", "above", "relative_width", "n"} <= set(
+        coverage.columns
+    )
+    assert coverage["upper"].iloc[0] == 0.95
+    assert ((coverage["coverage"] >= 0) & (coverage["coverage"] <= 1)).all()
+
 
 def test_study_without_ensemble_says_so(tmp_path):
     pytest.importorskip("spotpy")
@@ -930,6 +1002,9 @@ def test_study_without_ensemble_says_so(tmp_path):
     with pytest.raises(hb.ConfigurationError) as excinfo:
         study.assess_ensemble()
     assert "ran a parameter ensemble" in str(excinfo.value)
+    with pytest.raises(hb.ConfigurationError) as excinfo:
+        study.assess_coverage()
+    assert "recorded the coverage" in str(excinfo.value)
 
 
 def test_study_uncalibrated_job_skips_the_ensemble(tmp_path):

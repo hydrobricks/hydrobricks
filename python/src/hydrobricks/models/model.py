@@ -22,6 +22,7 @@ from hydrobricks.forcing import Forcing
 from hydrobricks.hydro_units import HydroUnits
 from hydrobricks.land_covers import GENERIC_COVER_ALIASES, GENERIC_SOIL_COVER_TYPES
 from hydrobricks.models.model_settings import ModelSettings
+from hydrobricks.modules.glacier import GlacierModule
 from hydrobricks.network import RiverNetworkGraph
 from hydrobricks.parameters import ParameterSet
 from hydrobricks.periods import Period, spinup_to_days
@@ -57,6 +58,26 @@ def _is_volumetric(units: str) -> bool:
 
 # Name of the netCDF file written by dump_outputs() into the output directory.
 RESULTS_FILENAME = "results.nc"
+
+# The snow options and their defaults. A model sets them with _set_snow_defaults,
+# passing the values it changes; a model that does not declare them gets these.
+# 'snow_melt_process': None means no snow at all.
+SNOW_DEFAULTS: dict[str, Any] = {
+    "snow_melt_process": "melt:degree_day",
+    "snow_rain_process": None,
+    "snow_redistribution": None,
+    # Whether the liquid water held in the snowpack moves with the redistributed snow.
+    # None: as the method does (wflow moves it; SnowSlide and Frey & Holzmann do not).
+    "snow_redistribution_liquid_water": None,
+    "snow_sublimation_process": None,
+    "snow_water_retention_process": None,
+    "snow_refreezing_process": None,
+    "rain_to_snowpack": False,
+}
+
+# The melt processes the 'refreeze:degree_day' process can pair with (it reads the
+# melting temperature of a degree-day melt process on the same snowpack).
+DEGREE_DAY_MELT_PROCESSES = ("melt:degree_day", "melt:degree_day_seasonal")
 
 
 class Model(ABC):
@@ -100,6 +121,9 @@ class Model(ABC):
             "land_cover_names",
         }
         self._is_initialized: bool = False
+        # The actions added to the model, in order (read by the evaluation layer,
+        # e.g. the glacier mass balance needs the snow-to-ice transformation dates).
+        self.actions: list[Action] = []
 
         # Default options
         self.options: dict[str, Any] = dict()
@@ -496,6 +520,17 @@ class Model(ABC):
         ----------
         action
             The action object. The dates must be sorted.
+
+        Returns
+        -------
+        True once the action is added.
+
+        Raises
+        ------
+        ModelError
+            If the action or the model is not initialized, or if the model rejects
+            the action (e.g. a glacier lookup table that does not match the glacier
+            cover of the hydro units; the reason is in the log).
         """
         if not action.is_initialized:
             raise ModelError(f"The action {action.name} has not been initialized.")
@@ -507,7 +542,16 @@ class Model(ABC):
                 is_initialized=False,
             )
 
-        return self.model.add_action(action.action)
+        # A rejected action would otherwise leave the model running without it
+        # (e.g. a static glacier during a whole calibration).
+        if not self.model.add_action(action.action):
+            raise ModelError(
+                f"The action {action.name} could not be added to the model: its "
+                f"initialization failed (see the logged error for the reason)."
+            )
+        self.actions.append(action)
+
+        return True
 
     def get_action_count(self) -> int:
         """
@@ -1186,6 +1230,11 @@ class Model(ABC):
 
         self._set_specific_options(kwargs)
         self._check_cover_types()
+        self._check_snow_options()
+        # The glacier module is loaded only with glacier covers: check its name now,
+        # so a typo fails whatever the covers.
+        if "glacier_module" in self.options:
+            GlacierModule.check_module(self.options["glacier_module"])
 
     def _check_cover_types(self) -> None:
         """
@@ -1438,9 +1487,10 @@ class Model(ABC):
         rest are alternative variants. Units, and the subbasins for their
         catchment-level components, are auto-assigned (in the C++ core) to the variant
         whose land-cover set matches their present land covers, so a unit lacking a
-        cover carries no zero-area brick for it. The default is a single variant (the
-        model's own structure). Models override this (e.g. Socont makes the glacier-free
-        variant the base and adds a with-glacier variant).
+        cover carries no zero-area brick for it. The default splits the glacier covers
+        off (see ``_split_glacier_variants``): a glacier-free base variant plus a
+        with-glacier one, or the model's own structure alone when it has no glacier.
+        Models override this for other splits (e.g. the HBV water variant).
 
         An entry may optionally be a 4-tuple
         ``(names, types, structure, options_override)`` where ``options_override`` is a
@@ -1448,7 +1498,153 @@ class Model(ABC):
         ``{"with_snow": False}`` for an HBV water variant, whose precipitation goes
         directly into open water with no snowpack).
         """
-        return [(self.land_cover_names, self.land_cover_types, self.structure)]
+        return self._split_glacier_variants(
+            self.land_cover_names, self.land_cover_types, self.structure
+        )
+
+    def _set_snow_defaults(self, **overrides: Any) -> None:
+        """Set the snow options: the shared defaults, with the model's own values.
+
+        Called in the model constructor before the user options are applied.
+
+        Parameters
+        ----------
+        **overrides
+            The snow options the model sets differently (keys of ``SNOW_DEFAULTS``).
+            ``snow_melt_process=None`` builds no snow unless the user sets one.
+        """
+        unknown = set(overrides) - set(SNOW_DEFAULTS)
+        if unknown:
+            raise ValueError(f"Unknown snow options: {sorted(unknown)}")
+        self.options.update({**SNOW_DEFAULTS, **overrides})
+
+    def _check_snow_options(self) -> None:
+        """Check that the snow options are compatible, before building anything.
+
+        The water retention requirements (for refreezing and for routing the rain to
+        the snowpacks) are checked when the snowpacks are generated.
+        """
+        if self.options.get("snow_redistribution_liquid_water"):
+            missing = [
+                name
+                for name in ("snow_redistribution", "snow_water_retention_process")
+                if self.options.get(name) is None
+            ]
+            if missing:
+                raise ConfigurationError(
+                    f"Moving the snowpack liquid water with the redistributed snow "
+                    f"('snow_redistribution_liquid_water') needs "
+                    f"{' and '.join(repr(name) for name in missing)}.",
+                    item_name="snow_redistribution_liquid_water",
+                    item_value=True,
+                    reason="Missing snow option",
+                )
+
+        refreezing = self.options.get("snow_refreezing_process")
+        melt = self.options.get("snow_melt_process")
+        if (
+            melt is not None
+            and refreezing == "refreeze:degree_day"
+            and melt not in DEGREE_DAY_MELT_PROCESSES
+        ):
+            raise ConfigurationError(
+                "The refreeze:degree_day process requires a degree-day snow melt "
+                "process (melt:degree_day or melt:degree_day_seasonal). Use "
+                "'refreeze:degree_day_seasonal' (own seasonal factor, PREVAH) with "
+                "other melt processes.",
+                item_name="snow_melt_process",
+                item_value=melt,
+                reason="Incompatible option",
+            )
+
+    def _snow_redistribution_liquid_water(self) -> bool:
+        """Whether the liquid water held in the snowpack moves with its snow.
+
+        Unset ('snow_redistribution_liquid_water' None), it follows the method: wflow
+        moves the liquid water, SnowSlide and Frey & Holzmann do not. There is liquid
+        water to move only with a snow water retention process.
+        """
+        redistribution = self.options.get("snow_redistribution")
+        if redistribution is None:
+            return False
+        if self.options.get("snow_water_retention_process") is None:
+            return False
+        liquid = self.options.get("snow_redistribution_liquid_water")
+        if liquid is None:
+            return redistribution == "transport:snow_wflow"
+        return bool(liquid)
+
+    def _set_glacier_defaults(self, module: str = "gsm") -> None:
+        """Set the glacier options and allow the glacier land cover type.
+
+        For the models that support glaciers, called in their constructor before the
+        user options are applied.
+
+        Parameters
+        ----------
+        module
+            The default glacier formulation (the 'glacier_module' option).
+        """
+        self.options["glacier_infinite_storage"] = True
+        self.options["glacier_module"] = module
+        self.options["snow_ice_transformation"] = None
+        if "glacier" not in self.allowed_land_cover_types:
+            self.allowed_land_cover_types.append("glacier")
+
+    @property
+    def _glacier_cover_names(self) -> list[str]:
+        """The names of the glacier land covers, in declaration order."""
+        return [
+            name
+            for name, cover_type in zip(self.land_cover_names, self.land_cover_types)
+            if cover_type == "glacier"
+        ]
+
+    def _add_glacier_bricks(self, melt_process: str | None) -> None:
+        """Set the glacier module and add its bricks to the structure.
+
+        The module is set (from the 'glacier_module' option) only when the model has
+        glacier covers, so ``self._glacier_module is not None`` means the model has
+        glaciers. Models call this where the brick order requires it in their
+        ``_define_structure``.
+
+        Parameters
+        ----------
+        melt_process
+            The ice melt process (usually the snow melt process).
+
+        Raises
+        ------
+        ConfigurationError
+            If the model has glacier covers but no melt process (no snow).
+        """
+        self._glacier_module = None
+        if not self._glacier_cover_names:
+            return
+        if melt_process is None:
+            raise ConfigurationError(
+                f"A glacier land cover needs a snow melt process in "
+                f"{type(self).__name__} (the glacier melts only when snow-free, and "
+                f"with the same melt formulation); set 'snow_melt_process'.",
+                item_name="snow_melt_process",
+                item_value=None,
+                reason="Glacier without snow",
+            )
+        self._glacier_module = GlacierModule.get_module(self.options["glacier_module"])
+        self._glacier_module.add_bricks(
+            self.structure,
+            self._glacier_cover_names,
+            melt_process=melt_process,
+            options=self.options,
+        )
+
+    def _add_glacier_parameter_aliases(self) -> None:
+        """Add the glacier module's parameter aliases and default values."""
+        if self._glacier_module is None:
+            return
+        names = self._glacier_cover_names
+        self.parameter_aliases.update(self._glacier_module.parameter_aliases(names))
+        self.parameter_defaults.update(self._glacier_module.parameter_defaults(names))
 
     def _split_glacier_variants(
         self,
@@ -1466,9 +1662,10 @@ class Model(ABC):
         without glaciers carries no glacier reservoir either. Returns the single input
         variant when there is no glacier cover or no glacier module is set.
 
-        Models that support glaciers call this from ``_define_structure_variants`` (the
+        The default ``_define_structure_variants`` calls this; a model overriding it
+        calls this on its own structures (e.g. HBV on its non-water covers). The
         glacier handling is thus shared, with the formulation pluggable via the glacier
-        module).
+        module.
         """
         glacier_names = [
             name for name, cover_type in zip(names, types) if cover_type == "glacier"
@@ -1501,53 +1698,32 @@ class Model(ABC):
         This method extracts relevant options and calls settings methods
         to generate the base structure.
         """
-        with_snow = True
-        snow_melt_process = "melt:degree_day"
-        snow_ice_transformation = None
-        snow_redistribution = None
-        snow_water_retention_process = None
-        snow_refreezing_process = None
-        snow_sublimation_process = None
-        rain_to_snowpack = False
-
-        if self.options.get("snow_melt_process") is not None:
-            snow_melt_process = self.options["snow_melt_process"]
-        if "snow_ice_transformation" in self.options:
-            snow_ice_transformation = self.options["snow_ice_transformation"]
-        if "snow_redistribution" in self.options:
-            snow_redistribution = self.options["snow_redistribution"]
-        if "snow_water_retention_process" in self.options:
-            snow_water_retention_process = self.options["snow_water_retention_process"]
-        if "snow_refreezing_process" in self.options:
-            snow_refreezing_process = self.options["snow_refreezing_process"]
-        if "snow_sublimation_process" in self.options:
-            snow_sublimation_process = self.options["snow_sublimation_process"]
-        if "rain_to_snowpack" in self.options:
-            rain_to_snowpack = self.options["rain_to_snowpack"]
-        # with_snow is on by default; an explicit option overrides it last, so it wins
-        # over the presence of a snow melt process (e.g. a water variant sets it False
-        # to send all precipitation directly into open water, with no snowpack).
-        if "with_snow" in self.options:
-            with_snow = self.options["with_snow"]
+        snow = {
+            key: self.options.get(key, value) for key, value in SNOW_DEFAULTS.items()
+        }
+        snow_melt_process = snow["snow_melt_process"]
+        # No snow melt process means no snow. An explicit 'with_snow' wins (e.g. the
+        # HBV water variant sets it False to send all precipitation directly into
+        # open water, with no snowpack).
+        with_snow = self.options.get("with_snow", snow_melt_process is not None)
 
         self.settings.generate_base_structure(
             self.land_cover_names,
             self.land_cover_types,
             with_snow=with_snow,
-            snow_melt_process=snow_melt_process,
-            # Which splitter divides precipitation into rain and snow. None
-            # keeps the default (linear, or CemaNeige when the melt is
-            # CemaNeige); 'snow_rain:threshold' switches to a single calibrated
-            # temperature. GR4J, GR6J and HBV already pass this from their own
-            # structure code; forwarding it here gives every model built through
-            # the shared path the same choice.
-            snow_rain_process=self.options.get("snow_rain_process"),
-            snow_ice_transformation=snow_ice_transformation,
-            snow_redistribution=snow_redistribution,
-            snow_water_retention_process=snow_water_retention_process,
-            snow_refreezing_process=snow_refreezing_process,
-            snow_sublimation_process=snow_sublimation_process,
-            rain_to_snowpack=rain_to_snowpack,
+            # Unused without snow, but the settings need a valid name.
+            snow_melt_process=snow_melt_process or "melt:degree_day",
+            # Which splitter divides precipitation into rain and snow. None keeps
+            # the default (linear, or CemaNeige when the melt is CemaNeige);
+            # 'snow_rain:threshold' switches to a single calibrated temperature.
+            snow_rain_process=snow["snow_rain_process"],
+            snow_ice_transformation=self.options.get("snow_ice_transformation"),
+            snow_redistribution=snow["snow_redistribution"],
+            snow_redistribution_liquid_water=self._snow_redistribution_liquid_water(),
+            snow_water_retention_process=snow["snow_water_retention_process"],
+            snow_refreezing_process=snow["snow_refreezing_process"],
+            snow_sublimation_process=snow["snow_sublimation_process"],
+            rain_to_snowpack=snow["rain_to_snowpack"],
             forest_interception=self.options.get("forest_interception", False),
             canopy_interception_process=self.options.get(
                 "canopy_interception_process", "outflow:threshold"

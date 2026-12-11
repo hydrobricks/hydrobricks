@@ -57,7 +57,8 @@ const vecDouble& ProcessLateralSnowSlide::GetRates() {
 
     // Current SWE value
     double swe = _container->GetContentWithChanges();  // [mm] Snow Water Equivalent
-    double snowDepth = swe * sweToDepthFactor;         // [mm] Snow depth calculated from SWE
+    _rateSourceContent = swe;
+    double snowDepth = swe * sweToDepthFactor;  // [mm] Snow depth calculated from SWE
 
     // Snow holding threshold
     float slope = std::max(_slopeDeg, *_minSlope);                      // [degrees]

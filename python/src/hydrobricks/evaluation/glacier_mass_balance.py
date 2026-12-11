@@ -28,6 +28,21 @@ This follows from
 M_snow``, so the snowfall, snowmelt and refreezing terms collapse into ``ΔS`` and
 only the snowpack stock and the ice melt are needed.
 
+The snow→ice transformation, however, takes snow out of the snowpack without it
+leaving the glacier (``dS/dt`` gets an extra ``- T``), so the transferred amount
+is added back::
+
+    B_i = S_i(t1) - S_i(t0) - Σ M_ice,i(t) + Σ T_i(t)
+
+Both transformation mechanisms are accounted for: the continuous
+``snow_ice_transformation`` process (its recorded output, see
+:meth:`~GlacierMassBalanceObservations.required_recordings`) and the
+:class:`~hydrobricks.actions.ActionGlacierSnowToIceTransformation` action. The action
+moves the whole glacier snowpack to the ice at the start of its date, before the
+step is computed, so the amount it transfers is the snowpack recorded at the end of
+the previous step; it is recovered from the recorded snowpack and the actions
+registered on the model (:meth:`~hydrobricks.models.Model.add_action`).
+
 This **flux-based surface** balance is preferred over a state difference
 ``Δ(snow + ice)`` because it excludes ice dynamics. With a delta-h glacier
 evolution, the state difference per elevation band is contaminated by the dynamic
@@ -37,10 +52,7 @@ clean surface balance whether or not the geometry evolves, and works with both
 the default infinite ice storage and a finite ice storage.
 
 Per-band mm w.e. is normalized by the **model's own (time-varying) glacier area**
-per unit, for self-consistency with the simulated geometry. With a finite storage
-and an ``ActionGlacierSnowToIceTransformation``, the snow→ice transfer adds a term
-to the balance; measure the snowpack stock consistently with the fixed observation
-date so the seasonal balance stays exact.
+per unit, for self-consistency with the simulated geometry.
 """
 
 from __future__ import annotations
@@ -540,7 +552,8 @@ class GlacierMassBalanceObservations(AuxiliaryObservation):
         """The glacier series needed by :meth:`simulated` for each glacier cover.
 
         For each glacier land cover this records the snowpack snow content, the ice
-        melt output, and (once) the land-cover fractions — the exact inputs of the
+        melt output, the snow→ice transformation output when the model has that
+        process, and (once) the land-cover fractions — the exact inputs of the
         flux-based surface balance. A targeted alternative to ``record_all=True``.
         """
         glacier_covers = [
@@ -552,14 +565,20 @@ class GlacierMassBalanceObservations(AuxiliaryObservation):
         for cover in glacier_covers:
             request.brick_states.append((f"{cover}_snowpack", "snow_content"))
             request.process_outputs.append((cover, "melt", "output"))
+            if _has_snow_ice_process(model):
+                request.process_outputs.append(
+                    (f"{cover}_snowpack", "snow_ice_transfo", "output")
+                )
         return request
 
     def simulated(self, model: Model) -> np.ndarray:
         """Compute the simulated glacier mass balance matching each observation.
 
-        For each target the flux-based surface balance ``B_i = ΔS_i − Σ M_ice,i`` is
-        evaluated per glacier hydro unit over the target's period, then aggregated
-        (area-weighted by the model's time-varying glacier area) to the target's
+        For each target the flux-based surface balance
+        ``B_i = ΔS_i − Σ M_ice,i + Σ T_i`` (``T`` being the snow→ice transformation,
+        see the module docstring) is evaluated per glacier hydro unit over the
+        target's period, then aggregated (area-weighted by the model's time-varying
+        glacier area) to the target's
         granularity — over all glacierized units for a whole-glacier target, or over
         the units whose elevation lies in the band for an elevation-bin target.
 
@@ -606,9 +625,16 @@ class GlacierMassBalanceObservations(AuxiliaryObservation):
         # to two orders of magnitude and the balance collapses towards ``dS`` alone.
         areas = model.get_recorded_hydro_unit_areas()  # (n_units,)
         basin_area = float(np.sum(areas))
-        snow_weighted = None  # sum over covers of snow depth * cover area
-        melt_weighted = None  # sum over covers of ice melt * cover area
-        glacier_area = None  # (n_units, n_time), the time-varying glacier area
+        has_transfo_process = _has_snow_ice_process(model)
+        action_steps = _snow_to_ice_action_steps(model, time)
+        snow_weighted = 0.0  # sum over covers of snow depth * cover area
+        melt_weighted = 0.0  # sum over covers of ice melt * cover area
+        # Sum over covers of the snow→ice transfer * cover area, booked at the step
+        # it happens; the action transfers (``prev``) are expressed over the glacier
+        # area of the previous step, the continuous ones (``now``) over the current.
+        transfo_now_weighted = 0.0
+        transfo_prev_weighted = 0.0
+        glacier_area = 0.0  # (n_units, n_time), the time-varying glacier area
         for cover in glacier_covers:
             s = model.get_recorded_hydro_unit_values(f"{cover}_snowpack:snow_content")
             m = model.get_recorded_hydro_unit_values(f"{cover}:melt:output")
@@ -618,14 +644,34 @@ class GlacierMassBalanceObservations(AuxiliaryObservation):
             # ``s * area``; for the flux the conversion (* basin_area / area) and the
             # weighting (* area) cancel, leaving ``m * basin_area``.
             sw = np.nan_to_num(s) * area
-            mw = np.nan_to_num(m) * basin_area
-            snow_weighted = sw if snow_weighted is None else snow_weighted + sw
-            melt_weighted = mw if melt_weighted is None else melt_weighted + mw
-            glacier_area = area if glacier_area is None else glacier_area + area
+            snow_weighted = snow_weighted + sw
+            melt_weighted = melt_weighted + np.nan_to_num(m) * basin_area
+            glacier_area = glacier_area + area
+            if has_transfo_process:
+                # A flux into a brick of the same unit is recorded over the land
+                # cover (unlike the ice melt, which goes to the outlet); ask for that
+                # basis explicitly rather than relying on the recorded one.
+                t = model.get_recorded_hydro_unit_values(
+                    f"{cover}_snowpack:snow_ice_transfo:output", basis="land_cover"
+                )
+                transfo_now_weighted = transfo_now_weighted + np.nan_to_num(t) * area
+            steps = action_steps.get(cover)
+            if steps is not None and steps.size:
+                # The action empties the snowpack at the start of the step: the
+                # amount moved to the ice is the snowpack at the end of the step
+                # before (positive part, as the action skips empty snowpacks).
+                tw = np.zeros_like(sw)
+                tw[:, steps] = np.maximum(sw[:, steps - 1], 0.0)
+                transfo_prev_weighted = transfo_prev_weighted + tw
 
+        glacier_area = np.broadcast_to(glacier_area, (len(areas), len(time)))
+        prev_area = np.concatenate([glacier_area[:, :1], glacier_area[:, :-1]], axis=1)
         with np.errstate(invalid="ignore", divide="ignore"):
             snow = np.where(glacier_area > 0, snow_weighted / glacier_area, np.nan)
             ice_melt = np.where(glacier_area > 0, melt_weighted / glacier_area, np.nan)
+            transfo = np.where(
+                glacier_area > 0, transfo_now_weighted / glacier_area, 0.0
+            ) + np.where(prev_area > 0, transfo_prev_weighted / prev_area, 0.0)
 
         # Unit elevations, aligned to the recorded (descending-elevation) order.
         recorded_ids = model.get_recorded_hydro_unit_ids()
@@ -642,7 +688,9 @@ class GlacierMassBalanceObservations(AuxiliaryObservation):
             # Per-unit surface balance over the period (mm w.e.).
             d_snow = snow[:, i1] - snow[:, i0]
             cum_ice_melt = np.nansum(ice_melt[:, i0 + 1 : i1 + 1], axis=1)
-            balance_unit = d_snow - cum_ice_melt
+            # Snow turned into ice left the snowpack but not the glacier.
+            cum_transfo = np.nansum(transfo[:, i0 + 1 : i1 + 1], axis=1)
+            balance_unit = d_snow - cum_ice_melt + cum_transfo
 
             # Representative glacier area per unit over the period (for weighting).
             # Units never glacierized over the period give an all-NaN slice (a
@@ -832,6 +880,34 @@ class GlacierMassBalanceObservations(AuxiliaryObservation):
             )
 
         return out.dropna(subset=["date_start", "date_end"]).reset_index(drop=True)
+
+
+def _has_snow_ice_process(model: Model) -> bool:
+    """Whether the model has the continuous snow→ice transformation process."""
+    options = getattr(model, "options", None) or {}
+    return bool(options.get("snow_ice_transformation"))
+
+
+def _snow_to_ice_action_steps(model: Model, time: pd.DatetimeIndex) -> dict:
+    """Steps at which a snow-to-ice transformation action fires, per glacier cover.
+
+    The recursive action fires at the start of every step whose date matches its
+    month and day (see ``Action::ApplyIfRecursive``), except the very first step of
+    the run (actions are only triggered when the clock advances). Returns a mapping
+    from land cover name to the integer step indices (all ``>= 1``).
+    """
+    steps: dict[str, np.ndarray] = {}
+    if len(time) < 2:
+        return steps
+    for action in getattr(model, "actions", None) or []:
+        if getattr(action, "name", None) != "ActionGlacierSnowToIceTransformation":
+            continue
+        cover = action.get_land_cover_name()
+        hit = (time.month == action.get_month()) & (time.day == action.get_day())
+        hit[0] = False
+        idx = np.flatnonzero(hit)
+        steps[cover] = np.union1d(steps.get(cover, np.array([], dtype=int)), idx)
+    return steps
 
 
 def _elevation_by_id(model: Model) -> dict[int, float]:

@@ -44,8 +44,10 @@ class GR4J(Model):
         et al., 2014), the bands being the hydro units. With a single hydro unit it
         changes nothing.
     snow_melt_process : str or None
-        Snowmelt method: None (no snow), 'melt:degree_day',
-        'melt:degree_day_aspect', 'melt:temperature_index', or 'melt:cemaneige'.
+        Snowmelt method: 'melt:cemaneige' (default), 'melt:degree_day',
+        'melt:degree_day_aspect', 'melt:temperature_index', or None (no snow, the
+        original model). CemaNeige needs the 'temperature' forcing, and
+        'temperature_min' and 'temperature_max' below 1500 m.
         'melt:temperature_index' requires a 'solar_radiation' forcing, and
         'melt:degree_day_aspect' an 'aspect_class' hydro unit property.
     snow_redistribution : str or None
@@ -53,6 +55,35 @@ class GR4J(Model):
     snow_sublimation_process : str or None
         Optional snow sublimation process removing snow directly to the atmosphere
         (default: None). One of 'sublimation:constant' or 'sublimation:pet'.
+    snow_water_retention_process : str or None
+        Optional liquid water holding in the snowpack (default: None), e.g.
+        'outflow:snow_holding'.
+    snow_refreezing_process : str or None
+        Optional refreezing of the retained liquid water (default: None), e.g.
+        'refreeze:degree_day'. Needs a water retention process.
+    rain_to_snowpack : bool
+        Whether the rain on a snowpack enters it (default: False). Needs a water
+        retention process.
+    glacier_infinite_storage : bool
+        Treat the glacier ice as an infinite storage (default: True). Set to False
+        to track the ice (glacier evolution, snow-to-ice transformation).
+    glacier_module : str
+        Glacier formulation (default: 'gsm', the Glacier Sub-Model of GSM-SOCONT).
+    snow_ice_transformation : str or None
+        Continuous transformation of the glacier snowpack into ice (default: None):
+        'transform:snow_ice_constant' or 'transform:snow_ice_swat'.
+
+    Notes
+    -----
+    The soil cover (``open``, the first non-glacier cover) runs the GR production
+    store and routing. ``glacier`` covers follow the GSM (Schaefli et al., 2005),
+    as in Socont: their rain + snowmelt and their ice melt drain through two
+    catchment-level linear reservoirs (``k_snow``, ``k_ice``) straight to the
+    outlet, bypassing the GR stores, which keep their equations for the ice-free
+    area. A glacier needs a snow melt process; the ice melts with it (degree-day
+    with CemaNeige, whose cold content and snow cover terms describe snow), and only
+    when snow-free. With ``lumped_runoff``, the glacier covers stay on the hydro
+    units.
     """
 
     def __init__(self, name: str = "gr4j", **kwargs: Any) -> None:
@@ -61,11 +92,8 @@ class GR4J(Model):
         # Default options
         self.options["discrete"] = True
         self.options["lumped_runoff"] = False
-        self.options["snow_melt_process"] = None
-        self.options["snow_rain_process"] = None
-        self.options["snow_redistribution"] = None
-        self.options["snow_sublimation_process"] = None
-        self.allowed_land_cover_types = ["open"]
+        self._set_snow_defaults(snow_melt_process="melt:cemaneige")
+        self._set_glacier_defaults()
 
         self._set_options(kwargs)
         self._pin_continuous_mode_solver(kwargs)
@@ -79,6 +107,17 @@ class GR4J(Model):
 
         except RuntimeError as err:
             raise ModelError(f"GR4J model initialization raised an exception: {err}")
+
+    def _glacier_melt_process(self) -> str | None:
+        """The ice melt process: the snow melt one, but degree-day for CemaNeige.
+
+        CemaNeige's cold content and snow cover terms describe a snowpack, not ice.
+        None without snow (a glacier then raises an error).
+        """
+        snow_melt = self.options.get("snow_melt_process")
+        if snow_melt == "melt:cemaneige":
+            return "melt:degree_day"
+        return snow_melt
 
     def _pin_continuous_mode_solver(self, kwargs: dict[str, Any]) -> None:
         """Pin an explicit solver for the continuous (discrete=False) GR formulation.
@@ -97,23 +136,6 @@ class GR4J(Model):
             self.solver = "heun_explicit"
             self.settings.set_solver(self.solver)
 
-    def _set_structure_basics(self) -> None:
-        snow_melt_process = self.options.get("snow_melt_process")
-        with_snow = snow_melt_process is not None
-        snow_rain_process = self.options.get("snow_rain_process")
-        snow_redistribution = self.options.get("snow_redistribution")
-        snow_sublimation_process = self.options.get("snow_sublimation_process")
-
-        self.settings.generate_base_structure(
-            self.land_cover_names,
-            self.land_cover_types,
-            with_snow=with_snow,
-            snow_melt_process=snow_melt_process or "melt:degree_day",
-            snow_rain_process=snow_rain_process,
-            snow_redistribution=snow_redistribution,
-            snow_sublimation_process=snow_sublimation_process,
-        )
-
     def _define_structure(self) -> None:
         """Define the GR4J model structure with all bricks and processes.
 
@@ -126,10 +148,24 @@ class GR4J(Model):
         """
         discrete = self.options["discrete"]
 
-        # The (single) land cover name follows the configured land cover, defaulting to
-        # 'open'; an explicit 'ground' is still accepted (backward compatibility). The
-        # soil store is named after it (``<cover>_soil``).
-        cover = self.land_cover_names[0]
+        # Glaciers (GSM-style, via the pluggable glacier module): the glacierized
+        # area drains through two catchment-level linear reservoirs to the outlet,
+        # bypassing the GR production store and routing.
+        self._add_glacier_bricks(self._glacier_melt_process())
+
+        # The (single) soil land cover name follows the first non-glacier land cover,
+        # defaulting to 'open'; an explicit 'ground' is still accepted (backward
+        # compatibility). The soil store is named after it (``<cover>_soil``).
+        cover = next(
+            (
+                name
+                for name, cover_type in zip(
+                    self.land_cover_names, self.land_cover_types
+                )
+                if cover_type != "glacier"
+            ),
+            "open",
+        )
         self._cover_name = cover
         soil = f"{cover}_soil"
 
@@ -186,6 +222,16 @@ class GR4J(Model):
                 },
             }
         }
+        # The glacier bricks keep their own level: the glacier covers stay on the
+        # hydro units, and their reservoirs are already catchment-level bricks.
+        glacier_keys = (
+            self._glacier_module.land_cover_keys(self._glacier_cover_names)
+            if self._glacier_module is not None
+            else set()
+        )
+        glacier_bricks = {
+            key: brick for key, brick in self.structure.items() if key in glacier_keys
+        }
         # Computed directly as the land cover it replaces, after the hydro units.
         subbasin_level = {
             "runoff_input": {
@@ -196,9 +242,9 @@ class GR4J(Model):
             }
         }
         for key, brick in self.structure.items():
-            if key != cover:
+            if key != cover and key not in glacier_keys:
                 subbasin_level[key] = {**brick, "attach_to": "subbasin"}
-        self.structure = {**unit_level, **subbasin_level}
+        self.structure = {**glacier_bricks, **unit_level, **subbasin_level}
 
     def _define_structure_discrete(self) -> None:
         """Discrete (exact) GR4J: production store and routing computed directly."""
@@ -301,6 +347,8 @@ class GR4J(Model):
             "production_store:capacity": ["X1"]
             # Others were already defined in parameter specs.
         }
+        # Glacier reservoir response factors (k_snow, k_ice), from the glacier module.
+        self._add_glacier_parameter_aliases()
 
         sp = f"{self._cover_name}_snowpack"
         if self.options["snow_melt_process"] == "melt:cemaneige":

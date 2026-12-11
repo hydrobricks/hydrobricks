@@ -72,11 +72,16 @@ const vecDouble& ProcessRoutingHBV::GetRates() {
     }
 
     // Scheduled delivery: the amount due this timestep (including any backlog from
-    // previous under-deliveries) plus the same-step share of this timestep's inflow.
-    double in = _container->SumIncomingFluxes();
+    // previous under-deliveries) plus the same-step share of this timestep's inflow,
+    // both as rates. The arriving water is read as it enters during the solve (as in
+    // routing:delay): the current rates of the upstream solver bricks and this step's
+    // amounts from forcing and instantaneous inputs. Reading the amounts of all the
+    // incoming fluxes only worked with the sequential solvers, which set them before
+    // this brick is solved; the others delivered the same-step share a step late.
+    double timeStep = GetTimeStepInDays();
+    double inRate = _container->SumIncomingChangeRates() + _container->SumIncomingAmounts() / timeStep;
 
-    // The delivery is an amount due this step; the solver takes rates.
-    return StoreRates({(std::max(0.0, _stuh[0]) + _uhOrd[0] * in) / GetTimeStepInDays()});
+    return StoreRates({std::max(0.0, _stuh[0]) / timeStep + _uhOrd[0] * inRate});
 }
 
 void ProcessRoutingHBV::Finalize() {
@@ -90,7 +95,9 @@ void ProcessRoutingHBV::Finalize() {
     // Water actually delivered to the outlet and actually received this timestep. The
     // applied rate can deviate from the scheduled delivery (solver stage averaging,
     // rate constraints), so both are measured on the committed amounts.
-    double delivered = *_outputs[0]->GetAmountPointer();
+    // Unweighted: the amount of a flux to the outlet is weighted by the unit area
+    // fraction, while the content and the schedule are in the unit's own depth.
+    double delivered = _outputs[0]->GetUnweightedAmount();
     double content = _container->GetContentWithoutChanges();
     double inflow = content - _previousContent + delivered;
     _previousContent = content;

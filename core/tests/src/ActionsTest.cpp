@@ -200,6 +200,36 @@ TEST_F(ActionsInModel, GlacierEvolutionDeltaHWorks) {
     EXPECT_NEAR(subbasin.GetHydroUnit(2)->GetLandCover("glacier")->GetAreaFraction(), 0.0, 0.0000001);
 }
 
+TEST_F(ActionsInModel, GlacierEvolutionDeltaHInitialAreaTolerance) {
+    // The initial glacier area of the lookup table must match the glacier cover: a
+    // rounded fraction is accepted, a missing pixel (625 m2) is not.
+    auto check = [this](double tableArea) {
+        SettingsBasin basinSettings;
+        basinSettings.AddHydroUnit(1, 1e7);
+        basinSettings.AddLandCover("ground", "", 1.0 - 0.123457);  // rounded to 6 decimals
+        basinSettings.AddLandCover("glacier", "", 0.123457);
+
+        Subbasin subbasin;
+        EXPECT_TRUE(subbasin.Initialize(basinSettings));
+        ModelHydro model(&subbasin);
+        EXPECT_TRUE(model.Initialize(_model, basinSettings));
+
+        ActionGlacierEvolutionDeltaH action;
+        axi hydroUnitIds(1);
+        hydroUnitIds << 1;
+        axxd areas(2, 1);
+        areas << tableArea, 0;
+        axxd volumes(2, 1);
+        volumes << tableArea * 50, 0;
+        action.AddLookupTables(10, "glacier", hydroUnitIds, areas, volumes);
+        return model.AddAction(&action);
+    };
+
+    double exactArea = 1234567.0;  // fraction 0.1234567 in the table, 0.123457 in the model
+    EXPECT_TRUE(check(exactArea));
+    EXPECT_FALSE(check(exactArea - 625.0));
+}
+
 TEST_F(ActionsInModel, LandCoverChangeIsRestoredOnRerun) {
     // Re-running a model with a land-cover-change action (e.g. in a calibration loop)
     // must restore the initial extents and reproduce the exact same result.

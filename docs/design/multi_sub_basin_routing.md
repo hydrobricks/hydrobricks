@@ -353,3 +353,102 @@ Kept for the record; the answers are in "Decisions taken" above.
 3. Per-subbasin structure variants: allowed (PR 2).
 4. Naming: `subbasin`.
 5. Network stored in `hydro_units.nc`.
+
+## 7. Measured accuracy of the routing schemes
+
+Measured 2026-09-23 against the analytical solutions of the equations the schemes
+discretise. The numbers below come from a throwaway diagnostic harness that is **not**
+in the repository; `core/tests/src/ReachValidationTest.cpp` keeps only the cases that
+assert (mass within 0.5 %, lag within 1 %, variance within 5 %, for setup A at
+Δt = 600 s). To reproduce the table, rebuild the harness on that fixture: 1200 spin-up
+steps at base flow, a one-step pulse, then the first two moments of the perturbation
+series.
+
+### Reference solutions
+
+- **Muskingum** is a linear storage, `S = K[XI + (1 − X)O]`. A constant inflow on an
+  empty reach gives `O(t) = I₀(1 − e^(−t/τ))` with `τ = K(1 − X)`, so the cumulative
+  volume after `T` is `I₀[T − τ(1 − e^(−T/τ))]`.
+- **Muskingum-Cunge** approximates the diffusion wave
+  `∂Q/∂t + c ∂Q/∂x = D ∂²Q/∂x²` with `D = Q/(2·B·S₀)`, whose impulse response has
+  centroid lag `L/c` and variance `2DL/c³`. That reference is linearised, so it holds
+  only for small perturbations; with a large wave `K` itself moves with discharge and
+  the comparison breaks down (see the third table).
+
+### Muskingum against the linear storage
+
+Relative error on the routed volume:
+
+| Δt [d] | X = 0 | X = 0.2 |
+| --- | --- | --- |
+| 2 | −0.62 % | −9.3 % |
+| 1 | −0.15 % | −8.9 % |
+| 0.5 | −0.038 % | −5.5 % |
+| 0.25 | −0.0095 % | −2.8 % |
+| 0.125 | −0.0024 % | −1.4 % |
+| 0.0625 | −0.0006 % | −0.69 % |
+
+Second order in Δt at `X = 0`, first order at `X = 0.2`; both converge monotonically,
+with no error plateau.
+
+### Muskingum-Cunge against the diffusion wave
+
+Variance ratio, measured over reference: 1.00 is exact, above 1 is too diffusive,
+below 1 not diffusive enough. "Divided" is the reach split by the Ponce and Theurer
+criterion, "single" the same reach routed as one element.
+
+Setup A: `L` = 20 km, `S₀` = 0.001, `B` = 20 m, `n` = 0.035, `Q₀` = 50 m³/s, `K` = 8840 s.
+
+| Δt [s] | Pulse | Sub-reaches | Divided | Single |
+| --- | --- | --- | --- | --- |
+| 600 | ×1.001 | 17 | 1.000 (lag 1.0000) | 1.007 (lag 0.9996) |
+| 600 | ×1.1 | 17 | 1.004 (mass +4.3 %) | 1.594 (mass +7.7 %) |
+| 300 | ×1.001 | 23 | 0.787 | 1.011 |
+| 150 | ×1.001 | 28 | 0.646 | 1.018 |
+
+Setup B: `L` = 86.4 km, `S₀` = 0.004, `B` = 15 m, `n` = 0.035, `Q₀` = 30 m³/s,
+`K` = 27551 s, small pulse (×1.001).
+
+| Δt/K | Sub-reaches | Divided | Single |
+| --- | --- | --- | --- |
+| 0.78 | 3 | 10.54 | 1.11 |
+| 0.39 | 6 | 9.15 | 1.11 |
+| 0.13 | 16 | 1.79 | 1.11 |
+| 0.065 | 30 | 1.28 | 1.11 |
+| 0.033 | 50 (capped) | 1.07 | 1.12 |
+
+Setup B with a 30 % pulse. The diffusion-wave reference does not apply here, which is
+why every single-element ratio sits at 26 to 28; the rows are still comparable with
+each other.
+
+| Δt [s] | Sub-reaches | Divided | Single |
+| --- | --- | --- | --- |
+| 900 | 50 | 1.09 | 28.4 |
+| 1800 | 30 | 51.7, lag 0.50 | not recorded |
+| 3600 | 16 | 2.24 | 27.0 |
+| 10800 | 6 | 10.1 | 26.7 |
+| 21600 | 3 | 25.3 | 26.6 |
+
+### What the numbers say
+
+- **A single element is remarkably stable.** For a small pulse it holds 1.01 to 1.12
+  across two decades of Δt and both geometries. This contradicts the rationale first
+  given for dividing the reach (that a long reach's weighting factor tends to pure
+  translation and loses the diffusion); that claim was removed from the changelog.
+- **The division is exact at the Δt the criterion targets** (setup A, 600 s: 1.000) but
+  under-diffuses at finer steps, down to 0.646. The cause is Cunge's `X` going negative
+  and being clamped to 0 once the sub-reaches are short.
+- **It is heavily over-diffusive for a small wave at a coarse step**, up to 10.5 in
+  setup B, improving only as the sub-reach count approaches the cap of 50.
+- **It wins decisively for a large wave at a fine step**: 1.09 against 28.4.
+- **One row looks like a bug.** Setup B, Δt = 1800 s, 30 sub-reaches: the centroid lag
+  halves and the variance ratio reaches 52, out of line with its neighbours in the same
+  column. The suspicion is the sub-step count changing mid-wave and dropping the
+  per-sub-reach routing memory. Not investigated.
+
+### Open decision
+
+Floor the division at `Δx ≥ q/(S₀·c)`, so `X` never needs clamping, then re-measure
+both setups at both pulse sizes before keeping or reverting the division (commit
+`0b25f9cc`). Until that is settled, the sub-reach count is fixed at the first time step
+from `channel:reference_discharge` and capped at 50, as described in D3.

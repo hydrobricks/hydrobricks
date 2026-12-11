@@ -59,8 +59,10 @@ class GR6J(GR4J):
         et al., 2014), the bands being the hydro units. With a single hydro unit it
         changes nothing.
     snow_melt_process : str or None
-        Snowmelt method: None (no snow), 'melt:degree_day',
-        'melt:degree_day_aspect', 'melt:temperature_index', or 'melt:cemaneige'.
+        Snowmelt method: 'melt:cemaneige' (default), 'melt:degree_day',
+        'melt:degree_day_aspect', 'melt:temperature_index', or None (no snow, the
+        original model). CemaNeige needs the 'temperature' forcing, and
+        'temperature_min' and 'temperature_max' below 1500 m.
         'melt:temperature_index' requires a 'solar_radiation' forcing, and
         'melt:degree_day_aspect' an 'aspect_class' hydro unit property.
     snow_redistribution : str or None
@@ -68,6 +70,12 @@ class GR6J(GR4J):
     snow_sublimation_process : str or None
         Optional snow sublimation process removing snow directly to the atmosphere
         (default: None). One of 'sublimation:constant' or 'sublimation:pet'.
+    snow_water_retention_process, snow_refreezing_process, rain_to_snowpack
+        The snowpack liquid water options, as in :class:`~hydrobricks.models.GR4J`.
+    glacier_infinite_storage, glacier_module, snow_ice_transformation
+        The glacier options, as in :class:`~hydrobricks.models.GR4J`: ``glacier``
+        covers follow the GSM, draining to the outlet through two linear reservoirs
+        (``k_snow``, ``k_ice``) that bypass the GR stores.
     """
 
     def __init__(self, name: str = "gr6j", **kwargs: Any) -> None:
@@ -78,11 +86,8 @@ class GR6J(GR4J):
         # Default options
         self.options["discrete"] = True
         self.options["lumped_runoff"] = False
-        self.options["snow_melt_process"] = None
-        self.options["snow_rain_process"] = None
-        self.options["snow_redistribution"] = None
-        self.options["snow_sublimation_process"] = None
-        self.allowed_land_cover_types = ["open"]
+        self._set_snow_defaults(snow_melt_process="melt:cemaneige")
+        self._set_glacier_defaults()
 
         self._set_options(kwargs)
         self._pin_continuous_mode_solver(kwargs)

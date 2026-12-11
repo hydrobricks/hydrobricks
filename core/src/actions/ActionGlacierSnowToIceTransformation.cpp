@@ -6,9 +6,11 @@
 
 ActionGlacierSnowToIceTransformation::ActionGlacierSnowToIceTransformation(int month, int day,
                                                                            const string& landCoverName)
-    : Action() {
+    : Action(),
+      _month(month),
+      _day(day),
+      _landCoverName(landCoverName) {
     AddRecursiveDate(month, day);
-    _landCoverName = landCoverName;
 }
 
 bool ActionGlacierSnowToIceTransformation::Init() {

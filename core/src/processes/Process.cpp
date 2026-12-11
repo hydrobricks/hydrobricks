@@ -23,8 +23,10 @@
 #include "ProcessInfiltrationSocont.h"
 #include "ProcessInterceptionGR4J.h"
 #include "ProcessInterceptionMenzel.h"
+#include "ProcessLateralSnowLiquidWater.h"
 #include "ProcessLateralSnowRedistributionFrey.h"
 #include "ProcessLateralSnowSlide.h"
+#include "ProcessLateralSnowWflow.h"
 #include "ProcessMeltCemaNeige.h"
 #include "ProcessMeltDegreeDay.h"
 #include "ProcessMeltDegreeDayAspect.h"
@@ -34,6 +36,7 @@
 #include "ProcessOutflowLinear.h"
 #include "ProcessOutflowLinearThreshold.h"
 #include "ProcessOutflowOverflow.h"
+#include "ProcessOutflowPowerLaw.h"
 #include "ProcessOutflowRest.h"
 #include "ProcessOutflowSlowcomp.h"
 #include "ProcessOutflowSnowHolding.h"
@@ -98,6 +101,13 @@ const std::unordered_map<string, ProcessEntry>& GetProcessRegistry() {
                 return std::make_unique<ProcessOutflowLinear>(b->GetWaterContainer());
             },
             &ProcessOutflowLinear::RegisterProcessSettings
+        }},
+
+        {"outflow:power_law", {
+            [](Brick* b) {
+                return std::make_unique<ProcessOutflowPowerLaw>(b->GetWaterContainer());
+            },
+            &ProcessOutflowPowerLaw::RegisterProcessSettings
         }},
 
         {"percolation:constant", {
@@ -474,6 +484,28 @@ const std::unordered_map<string, ProcessEntry>& GetProcessRegistry() {
                     std::format("Trying to apply transport processes to unsupported brick: {}", b->GetName()));
             },
             &ProcessLateralSnowSlide::RegisterProcessSettings
+        }},
+
+        {"transport:snow_wflow", {
+            [](Brick* b) -> std::unique_ptr<Process> {
+                if (b->GetCategory() == BrickCategory::Snowpack) {
+                    return std::make_unique<ProcessLateralSnowWflow>(dynamic_cast<Snowpack*>(b)->GetSnowContainer());
+                }
+                throw ModelConfigError(
+                    std::format("Trying to apply transport processes to unsupported brick: {}", b->GetName()));
+            },
+            &ProcessLateralSnowWflow::RegisterProcessSettings
+        }},
+
+        {"transport:snow_liquid_water", {
+            [](Brick* b) -> std::unique_ptr<Process> {
+                if (b->GetCategory() == BrickCategory::Snowpack) {
+                    return std::make_unique<ProcessLateralSnowLiquidWater>(b->GetWaterContainer());
+                }
+                throw ModelConfigError(
+                    std::format("Trying to apply transport processes to unsupported brick: {}", b->GetName()));
+            },
+            &ProcessLateralSnowLiquidWater::RegisterProcessSettings
         }},
 
         {"transport:snow_redistribution_frey", {

@@ -88,7 +88,9 @@ void ProcessRoutingDelay::Finalize() {
         return;
     }
 
-    double delivered = *_outputs[0]->GetAmountPointer();
+    // Unweighted: the amount of a flux to the outlet is weighted by the unit area
+    // fraction, while the content and the schedule are in the unit's own depth.
+    double delivered = _outputs[0]->GetUnweightedAmount();
     double content = _container->GetContentWithoutChanges();
     double inflow = content - _previousContent + delivered;
     _previousContent = content;

@@ -59,6 +59,30 @@ def test_invalid_glacier_module_on_model_raises():
         models.Socont(glacier_module="does_not_exist", **_GLACIER_COVERS)
 
 
+@pytest.mark.parametrize(
+    "model_class",
+    [models.Socont, models.HBV96, models.PrevahUniBE, models.GR4J, models.GR6J],
+)
+def test_invalid_glacier_module_raises_without_glacier_cover(model_class):
+    """The module name is checked even when no glacier cover loads the module."""
+    with pytest.raises(hb.ConfigurationError):
+        model_class(glacier_module="does_not_exist")
+
+
+@pytest.mark.parametrize(
+    "model_class",
+    [models.Socont, models.HBV96, models.PrevahUniBE, models.GR4J, models.GR6J],
+)
+def test_glacier_module_loaded_only_with_glacier_cover(model_class):
+    assert model_class()._glacier_module is None
+    kwargs = dict(
+        land_cover_names=["open", "glacier"], land_cover_types=["open", "glacier"]
+    )
+    if model_class in (models.GR4J, models.GR6J):
+        kwargs["snow_melt_process"] = "melt:degree_day"
+    assert model_class(**kwargs)._glacier_module is not None
+
+
 # ---------------------------------------------------------------------------
 # Shared formulation: parity across models
 # ---------------------------------------------------------------------------

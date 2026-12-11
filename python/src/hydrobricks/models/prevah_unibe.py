@@ -17,7 +17,6 @@ from hydrobricks.land_covers import (
     PREVAH_COVER_VEG_COV,
 )
 from hydrobricks.models.model import Model
-from hydrobricks.modules.glacier import GlacierModule
 
 logger = logging.getLogger(__name__)
 
@@ -141,7 +140,7 @@ class PrevahUniBE(Model):
 
     Options
     -------
-    snow_melt_process : str
+    snow_melt_process : str or None
         Snowmelt method (default: 'melt:temperature_index', PREVAH's
         radiation-corrected (Hock) melt). It requires a potential clear-sky
         radiation forcing ('solar_radiation'), e.g. computed from a DEM with
@@ -234,6 +233,11 @@ class PrevahUniBE(Model):
     firn_to_groundwater : bool
         Route the firn melt reservoir into the groundwater store SLZ1 (default:
         True, as in PREVAH); False routes it to the outlet.
+    snow_ice_transformation : str or None
+        Continuous transformation of the glacier snowpack into ice (default: None):
+        'transform:snow_ice_constant' or 'transform:snow_ice_swat'. Needs a glacier
+        land cover; the yearly alternative is the
+        :class:`~hydrobricks.actions.ActionGlacierSnowToIceTransformation` action.
 
     Land covers
     -----------
@@ -331,13 +335,13 @@ class PrevahUniBE(Model):
         super().__init__(name=name, **kwargs)
 
         # Default options
-        self.options["snow_melt_process"] = "melt:temperature_index"
-        self.options["snow_water_retention_process"] = "outflow:snow_holding_prevah"
-        self.options["snow_refreezing_process"] = "refreeze:degree_day_seasonal"
-        self.options["rain_to_snowpack"] = True
-        self.options["snow_rain_process"] = None
-        self.options["snow_redistribution"] = None
-        self.options["snow_sublimation_process"] = "sublimation:prevah"
+        self._set_snow_defaults(
+            snow_melt_process="melt:temperature_index",
+            snow_water_retention_process="outflow:snow_holding_prevah",
+            snow_refreezing_process="refreeze:degree_day_seasonal",
+            rain_to_snowpack=True,
+            snow_sublimation_process="sublimation:prevah",
+        )
         self.options["share_soil"] = True
         self.options["forest_interception"] = True
         self.options["interception_covers"] = None
@@ -345,10 +349,9 @@ class PrevahUniBE(Model):
         self.options["soil_et_process"] = "et:prevah"
         self.options["canopy_et_process"] = "et:open_water_prevah"
         self.options["wet_et_from_groundwater"] = True
-        self.options["glacier_infinite_storage"] = True
-        self.options["glacier_module"] = "prevah"
         self.options["firn_to_groundwater"] = True
-        self.allowed_land_cover_types = ["open", "forest", "wetland", "glacier"]
+        self.allowed_land_cover_types = ["open", "forest", "wetland"]
+        self._set_glacier_defaults("prevah")
 
         self._set_options(kwargs)
         self._resolve_interception_covers()
@@ -382,11 +385,6 @@ class PrevahUniBE(Model):
         soil-moisture-dependent percolation: with several, the percolation reads
         their area-weighted mean saturation.
         """
-        self._glacier_cover_names = [
-            name
-            for name, cover_type in zip(self.land_cover_names, self.land_cover_types)
-            if cover_type == "glacier"
-        ]
         self._wetland_cover_names = [
             name
             for name, cover_type in zip(self.land_cover_names, self.land_cover_types)
@@ -480,13 +478,7 @@ class PrevahUniBE(Model):
 
         # Glacier bricks (pluggable module). Called before the groundwater stores so
         # the firn melt reservoir can feed slz1 with a forward flux.
-        self._glacier_module = GlacierModule.get_module(self.options["glacier_module"])
-        self._glacier_module.add_bricks(
-            self.structure,
-            self._glacier_cover_names,
-            melt_process=self.options["snow_melt_process"],
-            options=self.options,
-        )
+        self._add_glacier_bricks(self.options["snow_melt_process"])
 
         # Soil moisture storage (plant-available field capacity FC): ET limited by
         # the CU fraction (lp = CU). The overflow is a numerical safety only (the
@@ -1266,19 +1258,6 @@ class PrevahUniBE(Model):
 
         return names[0] if len(names) == 1 else names
 
-    def _define_structure_variants(
-        self,
-    ) -> list[tuple[list[str], list[str], dict[str, Any]]]:
-        """Make the glacier-free structure the base, adding a with-glacier variant.
-
-        As in Socont/HBV: glacier-free units use the base structure (no glacier
-        brick at all), glacierized units the with-glacier variant. The split is
-        handled by the shared glacier machinery.
-        """
-        return self._split_glacier_variants(
-            self.land_cover_names, self.land_cover_types, self.structure
-        )
-
     def _define_parameter_aliases(self) -> None:
         """Define PREVAH parameter aliases (literature names).
 
@@ -1305,13 +1284,7 @@ class PrevahUniBE(Model):
         for cover_name in self._wetland_cover_names:
             alias = "wet_fraction" if single_wetland else f"wet_fraction_{cover_name}"
             self.parameter_aliases[f"{cover_name}:split_fraction"] = [alias]
-        if self._glacier_module is not None:
-            self.parameter_aliases.update(
-                self._glacier_module.parameter_aliases(self._glacier_cover_names)
-            )
-            self.parameter_defaults.update(
-                self._glacier_module.parameter_defaults(self._glacier_cover_names)
-            )
+        self._add_glacier_parameter_aliases()
 
     def _define_parameter_constraints(self) -> None:
         """Define parameter constraints, ranges and links for the PREVAH model.
@@ -1350,38 +1323,5 @@ class PrevahUniBE(Model):
         self.parameter_links = {"k_gw3": ("k_gw1", 1.0 / 9.0)}
 
     def _set_specific_options(self, kwargs: dict[str, Any]) -> None:
-        """Validate PREVAH-specific option combinations."""
-        retention = self.options.get("snow_water_retention_process")
-        refreezing = self.options.get("snow_refreezing_process")
-
-        if self.options.get("rain_to_snowpack") and retention is None:
-            raise ConfigurationError(
-                "Routing the rain to the snowpacks requires a snow water "
-                "retention process.",
-                item_name="rain_to_snowpack",
-                item_value=True,
-                reason="Missing snow water retention process",
-            )
-
-        if refreezing is not None:
-            if retention is None:
-                raise ConfigurationError(
-                    "Snow refreezing requires a snow water retention process.",
-                    item_name="snow_refreezing_process",
-                    item_value=refreezing,
-                    reason="Missing snow water retention process",
-                )
-            melt = self.options.get("snow_melt_process")
-            if refreezing == "refreeze:degree_day" and melt not in (
-                "melt:degree_day",
-                "melt:degree_day_seasonal",
-            ):
-                raise ConfigurationError(
-                    "The refreeze:degree_day process requires a degree-day snow "
-                    "melt process (melt:degree_day or melt:degree_day_seasonal). "
-                    "Use 'refreeze:degree_day_seasonal' (own seasonal factor, "
-                    "PREVAH) with other melt processes.",
-                    item_name="snow_melt_process",
-                    item_value=melt,
-                    reason="Incompatible option",
-                )
+        """No model-specific option to check: the snow options are checked
+        by :class:`Model`."""

@@ -68,6 +68,40 @@ sampled set and its objective value to ``<output>/calibration.<format>``
 ``save_simulations`` stores the whole simulated series of every iteration —
 one column per time step, per repetition — so it is off unless asked for.
 
+Several parameter sets usually fit the observations almost as well as the best
+one. The optional ``ensemble`` section keeps them, and runs them all, so the
+simulation comes with a parameter uncertainty band (see
+:mod:`hydrobricks.ensemble`)::
+
+    calibration:
+      algorithm: mc            # a sampler that explores, not one that converges
+      repetitions: 5000
+      objective: kge_2012
+      parameters: [a_snow, A, k_quick]
+
+    ensemble:
+      threshold: 0.7           # keep every set scoring at least 0.7 (GLUE)
+      keep: 50                 # at most this many, the best ones
+      dedup_tol: 0.01          # drop sets repeating another within 1 % of the range
+      file: parameter_sets.csv # written after the calibration, read back to run
+      metrics: [kge_2012, nse] # scored per set, per period
+      quantiles: [0.05, 0.5, 0.95]
+      workers: 4               # sets run at the same time (one model each)
+      plot: true               # band_<period>.png, needs matplotlib
+
+:meth:`Project.calibrate` then writes the retained sets to ``file`` (a plain
+CSV, one row per set) and :meth:`Project.run_ensemble` runs the model once per
+set, writing the series, the band and the per-set scores under
+``<output>/ensemble/``. A section with a ``file`` but no selection key runs the
+sets of an existing file, wherever they come from::
+
+    ensemble:
+      file: parameter_sets.csv
+
+The best 50 sets of a converging optimizer (``dds``, ``sceua``) are variations
+of one solution and their band is meaningless; sample with ``mc``, ``lhs`` or
+``dream`` and select on a threshold.
+
 ``calibration.options`` carries the algorithm's own settings, forwarded to its
 SPOTPY ``sample()`` — DDS's ``trials``, SCE-UA's ``ngs`` (number of complexes),
 ``kstop``, ``pcento`` and ``peps``, and so on::
@@ -191,6 +225,27 @@ the preprocessing examples), through the optional ``actions`` section::
         land_cover: glacier        # default: 'glacier'
         update_month: October      # default: 'October'
 
+The snow left on a glacier can be turned into ice in two ways. Continuously,
+by a process of the glacier snowpack (the ``snow_ice_transformation`` model
+option: ``transform:snow_ice_constant`` or ``transform:snow_ice_swat``, with
+their parameters in the parameter set), or once a year, at the end of the
+accumulation season, by the ``snow_to_ice`` action, which moves the whole
+remaining snowpack into the ice::
+
+    model:
+      name: socont
+      options:
+        glacier_infinite_storage: false
+        snow_ice_transformation: transform:snow_ice_swat   # continuous
+
+    actions:
+      snow_to_ice:                 # yearly ('snow_to_ice: true' for the defaults)
+        land_cover: glacier        # or a list; default: 'glacier'
+        update_month: September    # default: 'September'
+        update_day: 30             # default: 30
+
+The action needs a finite ice storage (``glacier_infinite_storage: false``).
+
 The model can also be a custom structure declared as data (see
 :class:`~hydrobricks.models.custom.CustomModel`): use
 ``model: {structure: my_structure.yaml}`` instead of a pre-built ``name``.
@@ -204,9 +259,11 @@ use the Python API, starting from the objects returned by
 from __future__ import annotations
 
 import difflib
+import inspect
 import logging
 import numbers
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -239,6 +296,7 @@ _TOP_LEVEL_KEYS = {
     "data_parameters",
     "actions",
     "calibration",
+    "ensemble",
     "prevah",
     "output",
     "cache",
@@ -253,10 +311,12 @@ def _model_registry() -> dict[str, type[Model]]:
     registry = {}
     for attr in models.__all__:
         obj = getattr(models, attr)
+        # Abstract bases (e.g. HBV, refined by HBV96) cannot be instantiated.
         if (
             isinstance(obj, type)
             and issubclass(obj, Model)
             and obj is not Model
+            and not inspect.isabstract(obj)
             and getattr(obj, "registrable", True)
         ):
             registry[attr.lower()] = obj
@@ -305,6 +365,14 @@ class Project:
         The validated ``calibration`` section (algorithm, repetitions,
         objective, transform, parameters), or ``None`` when the project file
         has none. Used as the defaults of :meth:`calibrate`.
+    ensemble
+        The validated ``ensemble`` section (how many parameter sets to keep and
+        how to run them), or ``None`` when the project file has none. Used as
+        the defaults of :meth:`run_ensemble`.
+    parameter_sets
+        The :class:`~hydrobricks.ensemble.ParameterEnsemble` the last
+        :meth:`calibrate` retained, or ``None``. :meth:`run_ensemble` falls back
+        to the declared file when this is empty.
     base_dir
         The directory the configuration paths were resolved against.
     """
@@ -320,6 +388,8 @@ class Project:
     hydro_units: HydroUnits | None = None
     catchment: Any | None = None
     calibration: dict | None = field(default=None, repr=False)
+    ensemble: dict | None = field(default=None, repr=False)
+    parameter_sets: Any | None = field(default=None, repr=False)
     base_dir: Path | None = None
     actions: list = field(default_factory=list, repr=False)
     gauges: list = field(default_factory=list, repr=False)
@@ -442,7 +512,9 @@ class Project:
             Discharge transformation applied within the objective — anything
             :meth:`DischargeTransform.from_spec
             <hydrobricks.evaluation.transforms.DischargeTransform.from_spec>`
-            accepts (e.g. ``'power(0.2)'``). Default: the file value, or none.
+            accepts (e.g. ``'power(0.2)'``), or a list of them (the objective is
+            then the mean of the metric over the transforms). Default: the file
+            value, or none.
         parameters
             Names of the parameters to calibrate (model parameters or
             data_parameters). Required here or in the file.
@@ -466,7 +538,10 @@ class Project:
             ``parameters``, ``index``) extended with ``sampler``,
             ``algorithm``, ``repetitions`` and ``model_runs`` (the parameter
             sets actually simulated, rejected ones excluded; ``None`` for a
-            parallel calibration, whose workers count separately).
+            parallel calibration, whose workers count separately). With an
+            ``ensemble`` section that selects sets, the retained
+            :class:`~hydrobricks.ensemble.ParameterEnsemble` is added as
+            ``ensemble`` (and written to its file).
         """
         import hydrobricks.trainer as trainer
 
@@ -581,7 +656,7 @@ class Project:
         )
         best = trainer.get_best(sampler)
         self.parameters.set_values(best["parameters"])
-        return {
+        record = {
             **best,
             "sampler": sampler,
             "algorithm": algorithm,
@@ -589,6 +664,268 @@ class Project:
             # Counted in this process only: parallel workers count in their own copy.
             "model_runs": spot_setup.model_runs if parallel == "seq" else None,
         }
+        retained = self._retain_ensemble(sampler)
+        if retained is not None:
+            record["ensemble"] = retained
+        return record
+
+    def _retain_ensemble(self, sampler: Any) -> Any | None:
+        """Select the ensemble the file declares out of a finished calibration.
+
+        The sets are read from the sampler (so they are available whatever the
+        ``calibration.database`` format, in-memory included), selected as the
+        ``ensemble`` section asks, stored on :attr:`parameter_sets` and written
+        to the declared file.
+        """
+        spec = self.ensemble
+        if spec is None or not spec.get("selects"):
+            return None
+
+        from hydrobricks.ensemble import ParameterEnsemble
+
+        ensemble = ParameterEnsemble.from_sampler(
+            sampler,
+            keep=spec["keep"],
+            threshold=spec["threshold"],
+            quantile=spec["quantile"],
+            pareto=spec["pareto"],
+            dedup_tol=spec["dedup_tol"],
+            objective=spec["objective"],
+        )
+        self.parameter_sets = ensemble
+        ensemble.to_csv(self._ensemble_file(write=True))
+        return ensemble
+
+    def _ensemble_file(self, write: bool = False) -> Path:
+        """Where the parameter sets are written to, or read from.
+
+        An absolute path is taken as given. A relative one lives in the output
+        directory (so the jobs of a study never collide); when reading, a file
+        of that name next to the project file is used when the output directory
+        has none - which is how a hand-made set of parameter sets is declared.
+        """
+        name = (self.ensemble or {}).get("file") or "parameter_sets.csv"
+        path = Path(name)
+        if path.is_absolute():
+            return path
+        in_output = (self.output_dir or Path()) / path
+        if write or in_output.is_file():
+            return in_output
+        beside_project = (self.base_dir or Path()) / path
+        return beside_project if beside_project.is_file() else in_output
+
+    @property
+    def parameter_sets_file(self) -> Path:
+        """The file :meth:`run_ensemble` reads the parameter sets from.
+
+        Where :meth:`calibrate` writes them too, unless a file of that name
+        sits next to the project file (see the ``ensemble`` section).
+        """
+        return self._ensemble_file()
+
+    def _worker_bundle(self) -> tuple:
+        """A new copy of the project for one more ensemble worker.
+
+        Built from the project file and set up over the full simulation span,
+        as a loaded project is (a model cannot run two sets at once, nor be set
+        up twice).
+        """
+        copy = load_project(self.config, base_dir=self.base_dir)
+        return copy.model, copy.parameters, copy.forcing
+
+    def run_ensemble(
+        self,
+        sets: Any = None,
+        metrics: list[str] | None = None,
+        transforms: Any = None,
+        quantiles: list[float] | None = None,
+        save: bool | None = None,
+        keep_discharge: bool | None = None,
+        on_done: Any = None,
+        workers: int | None = None,
+        plot: bool | None = None,
+    ) -> Any:
+        """Run the model once per parameter set and return the ensemble run.
+
+        The model keeps the setup it already has (the full simulation span with
+        the project spin-up), so every declared period is scored for every set.
+        The project parameter values are left as they were.
+
+        Parameters
+        ----------
+        sets
+            The parameter sets to run: a
+            :class:`~hydrobricks.ensemble.ParameterEnsemble`, a path to a CSV
+            file, a DataFrame or a list of ``{name: value}`` mappings. Default:
+            the sets the last :meth:`calibrate` retained, or the file the
+            ``ensemble`` section declares.
+        metrics
+            Metric names scored per set and period. Default: the file's
+            ``ensemble.metrics``, else the calibration objective, else
+            ``'kge_2012'``.
+        transforms
+            Discharge transformation(s) applied before the metrics. Default:
+            the file's ``ensemble.transforms``, else the calibration transform.
+        quantiles
+            The quantiles of the band written with ``save``. Default: the
+            file's ``ensemble.quantiles`` (5th, 50th and 95th percentiles).
+        save
+            Whether to write the sets, the series, the band and the scores to
+            ``<output>/ensemble/``. Default: the file's ``ensemble.save``
+            (true).
+        keep_discharge
+            Whether to keep every simulated series in memory (needed for the
+            band). Default: the file's ``ensemble.keep_discharge`` (true).
+        on_done
+            Called with ``(position, set_id, reason or None)`` as each set
+            finishes, for progress reporting.
+        workers
+            The number of sets run at the same time, in threads. Default: the
+            file's ``ensemble.workers`` (1). Every worker beyond the first runs
+            its own copy of the project, built from the project file and set up
+            over the full simulation span (one setup each, and one model in
+            memory each); the parameters left out of the sets keep the values
+            they have on :attr:`parameters`.
+        plot
+            Whether to also draw the band against the observations, one figure
+            per declared period (``band_calibration.png``, ...), next to the
+            other outputs (so only with ``save``). Default: the file's
+            ``ensemble.plot`` (false). Needs matplotlib.
+
+        Returns
+        -------
+        hydrobricks.ensemble.EnsembleRun
+            The series per set, the scores per set and the sets skipped.
+        """
+        from hydrobricks.ensemble import run_ensemble as _run_ensemble
+
+        spec = self.ensemble or {}
+        if sets is None:
+            sets = self.parameter_sets
+        if sets is None:
+            path = self._ensemble_file()
+            if not path.is_file():
+                raise ConfigurationError(
+                    f"No parameter sets to run: '{path}' does not exist. "
+                    "Calibrate first (with an 'ensemble' section that selects "
+                    "sets), pass sets= or declare the file holding them.",
+                    item_name="ensemble.file",
+                    item_value=str(path),
+                    reason="No parameter sets",
+                )
+            sets = path
+
+        if metrics is None:
+            metrics = spec.get("metrics")
+        if metrics is None:
+            objective = (self.calibration or {}).get("objective")
+            metrics = [objective] if objective else ["kge_2012"]
+        if transforms is None:
+            transforms = spec.get("transforms")
+        if transforms is None:
+            transforms = (self.calibration or {}).get("transform")
+        if not isinstance(transforms, list):
+            transforms = [transforms]
+        if save is None:
+            save = spec.get("save", True)
+        if keep_discharge is None:
+            keep_discharge = spec.get("keep_discharge", True)
+        if quantiles is None:
+            quantiles = spec.get("quantiles") or [0.05, 0.5, 0.95]
+        if workers is None:
+            workers = spec.get("workers", 1)
+        if plot is None:
+            plot = spec.get("plot", False)
+
+        run = _run_ensemble(
+            self.model,
+            self.parameters,
+            sets,
+            forcing=self.forcing,
+            observations=self.observations,
+            periods=self.periods if self.observations is not None else None,
+            metrics=metrics,
+            transform=transforms,
+            keep_discharge=keep_discharge,
+            on_done=on_done,
+            workers=workers,
+            setup_factory=self._worker_bundle,
+        )
+        if save:
+            directory = (self.output_dir or Path()) / "ensemble"
+            run.to_csv(directory)
+            if run.discharge is not None:
+                run.quantiles(quantiles).to_csv(
+                    directory / "quantiles.csv", index_label="date"
+                )
+            coverage = self.ensemble_coverage(run, quantiles)
+            if coverage is not None:
+                coverage.to_csv(directory / "coverage.csv", index_label="period")
+            if plot and run.discharge is not None:
+                self._plot_ensemble(run, directory, quantiles)
+        return run
+
+    def ensemble_coverage(
+        self, run: Any, quantiles: list[float] | None = None
+    ) -> pd.DataFrame | None:
+        """How well the band of an ensemble run holds the observations.
+
+        :meth:`EnsembleRun.coverage <hydrobricks.EnsembleRun.coverage>` on
+        every declared period, for the band spanning the outermost of the
+        ``quantiles`` (default: the file's ``ensemble.quantiles``, i.e. 5-95 %).
+        Written to ``<output>/ensemble/coverage.csv`` by :meth:`run_ensemble`.
+
+        Returns
+        -------
+        pandas.DataFrame or None
+            One row per period, plus the ``lower`` and ``upper`` quantiles of
+            the band; ``None`` without observations or without the series
+            (``keep_discharge: false``).
+        """
+        if self.observations is None or run.discharge is None:
+            return None
+        if quantiles is None:
+            quantiles = (self.ensemble or {}).get("quantiles") or [0.05, 0.95]
+        lower, upper = _band_edges(quantiles)
+        table = run.coverage(self.observations, self.periods, lower, upper)
+        table.insert(0, "upper", upper)
+        table.insert(0, "lower", lower)
+        return table
+
+    def _plot_ensemble(self, run: Any, directory: Path, quantiles: list) -> None:
+        """Draw the band on every declared period, one PNG file each.
+
+        The band spans the outermost of the requested quantiles. The whole
+        simulation is only drawn when no other period is declared: decades of
+        daily values make an unreadable figure.
+        """
+        from hydrobricks._optional import plt
+
+        names = [
+            name for name in self.periods.defined_periods() if name != "simulation"
+        ] or ["simulation"]
+        label = Path(self.output_dir).name if self.output_dir else None
+        lower, upper = _band_edges(quantiles)
+        for name in names:
+            ax = run.plot(
+                observations=self.observations,
+                period=name,
+                periods=self.periods,
+                lower=lower,
+                upper=upper,
+                path=directory / f"band_{name}.png",
+                # The output folder names the run (the job id in a study).
+                title=f"{label} - {name}" if label else None,
+            )
+            plt.close(ax.figure)
+
+
+def _band_edges(quantiles: Sequence[float]) -> tuple[float, float]:
+    """The band of a list of quantiles: its outermost two (5-95 % without two)."""
+    lower, upper = min(quantiles), max(quantiles)
+    if lower == upper:
+        return 0.05, 0.95
+    return float(lower), float(upper)
 
 
 def load_project(
@@ -1996,11 +2333,18 @@ def _validate_calibration(config: dict, errors: list[str]) -> dict | None:
     if out["transform"] is not None:
         from hydrobricks.evaluation.transforms import DischargeTransform
 
-        try:
-            DischargeTransform.from_spec(out["transform"])
-        except (HydroBricksError, ValueError, TypeError) as err:
-            message = err.args[0] if getattr(err, "args", None) else str(err)
-            errors.append(f"calibration.transform: {message}")
+        # A list: the objective is the mean of the metric over the transforms.
+        specs = out["transform"]
+        if not isinstance(specs, list):
+            specs = [specs]
+        elif not specs:
+            errors.append("calibration.transform: the list of transforms is empty.")
+        for spec in specs:
+            try:
+                DischargeTransform.from_spec(spec)
+            except (HydroBricksError, ValueError, TypeError) as err:
+                message = err.args[0] if getattr(err, "args", None) else str(err)
+                errors.append(f"calibration.transform: {message}")
     params = out["parameters"]
     if params is not None and (
         not isinstance(params, list) or not all(isinstance(p, str) for p in params)
@@ -2010,6 +2354,175 @@ def _validate_calibration(config: dict, errors: list[str]) -> dict | None:
             "calibrate."
         )
         out["parameters"] = None
+    return out
+
+
+_ENSEMBLE_SELECTION_KEYS = ("keep", "threshold", "quantile", "pareto")
+
+
+def _validate_ensemble(config: dict, errors: list[str]) -> dict | None:
+    """Validate the ensemble section (keeping and running several sets).
+
+    Two roles in one section: which sets a calibration retains (the selection
+    keys, see :meth:`ParameterEnsemble.select`), and how they are then run and
+    scored. A section with ``file`` alone runs the sets of an existing file.
+    """
+    section = config.get("ensemble")
+    if section is None:
+        return None
+    if not isinstance(section, dict):
+        errors.append(
+            "ensemble: expected a mapping (keep, threshold, file, metrics, ...)."
+        )
+        return None
+    valid = {
+        "keep",
+        "threshold",
+        "quantile",
+        "pareto",
+        "dedup_tol",
+        "objective",
+        "file",
+        "metrics",
+        "transforms",
+        "quantiles",
+        "save",
+        "keep_discharge",
+        "workers",
+        "plot",
+    }
+    _check_keys(section, valid, "ensemble", errors)
+
+    out: dict[str, Any] = {
+        "keep": None,
+        "threshold": None,
+        "quantile": None,
+        "pareto": False,
+        "dedup_tol": 0.0,
+        "objective": None,
+        "file": "parameter_sets.csv",
+        "metrics": None,
+        "transforms": None,
+        "quantiles": [0.05, 0.5, 0.95],
+        "save": True,
+        "keep_discharge": True,
+        "workers": 1,
+        "plot": False,
+    }
+
+    keep = section.get("keep")
+    if keep is not None:
+        if isinstance(keep, bool) or not isinstance(keep, int) or keep < 1:
+            errors.append(
+                f"ensemble.keep: expected the number of sets to keep (a positive "
+                f"integer), got {keep!r}."
+            )
+        else:
+            out["keep"] = int(keep)
+
+    workers = section.get("workers")
+    if workers is not None:
+        if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
+            errors.append(
+                f"ensemble.workers: expected the number of sets run at the same "
+                f"time (a positive integer), got {workers!r}."
+            )
+        else:
+            out["workers"] = int(workers)
+
+    for key in ("threshold", "quantile", "dedup_tol"):
+        value = section.get(key)
+        if value is None:
+            continue
+        number = _get_number(section, key, "ensemble", errors)
+        if number is None:
+            continue
+        if key == "quantile" and not 0.0 <= number < 1.0:
+            errors.append(
+                f"ensemble.quantile: expected a quantile in [0, 1), got {number}."
+            )
+            continue
+        if key == "dedup_tol" and number < 0:
+            errors.append(
+                f"ensemble.dedup_tol: expected a fraction of the parameter range "
+                f"(0 or more), got {number}."
+            )
+            continue
+        out[key] = float(number)
+
+    pareto = _get_bool(section, "pareto", "ensemble", errors)
+    if pareto is not None:
+        out["pareto"] = pareto
+
+    for key in ("save", "keep_discharge", "plot"):
+        value = _get_bool(section, key, "ensemble", errors)
+        if value is not None:
+            out[key] = value
+
+    objective = _get_str(section, "objective", "ensemble", errors)
+    if objective is not None:
+        out["objective"] = objective
+
+    file = _get_str(section, "file", "ensemble", errors)
+    if file is not None:
+        out["file"] = file
+
+    metrics = section.get("metrics")
+    if metrics is not None:
+        if isinstance(metrics, str):
+            metrics = [metrics]
+        if not isinstance(metrics, list) or not all(
+            isinstance(m, str) for m in metrics
+        ):
+            errors.append("ensemble.metrics: expected a list of metric names.")
+        else:
+            out["metrics"] = list(metrics)
+
+    transforms = section.get("transforms")
+    if transforms is not None:
+        if not isinstance(transforms, list):
+            transforms = [transforms]
+        from hydrobricks.evaluation.transforms import DischargeTransform
+
+        for spec in transforms:
+            try:
+                DischargeTransform.from_spec(None if spec in (None, "none") else spec)
+            except (HydroBricksError, ValueError, TypeError) as err:
+                message = err.args[0] if getattr(err, "args", None) else str(err)
+                errors.append(f"ensemble.transforms: {message}")
+        out["transforms"] = list(transforms)
+
+    quantiles = section.get("quantiles")
+    if quantiles is not None:
+        if not isinstance(quantiles, list) or not quantiles:
+            errors.append(
+                "ensemble.quantiles: expected a non-empty list of quantiles "
+                "(e.g. [0.05, 0.5, 0.95])."
+            )
+        else:
+            values = []
+            for value in quantiles:
+                if (
+                    isinstance(value, bool)
+                    or not isinstance(value, numbers.Real)
+                    or not 0.0 <= float(value) <= 1.0
+                ):
+                    errors.append(
+                        f"ensemble.quantiles: expected numbers in [0, 1], got "
+                        f"{value!r}."
+                    )
+                else:
+                    values.append(float(value))
+            if values:
+                out["quantiles"] = values
+
+    selects = any(section.get(key) is not None for key in _ENSEMBLE_SELECTION_KEYS)
+    if not selects and "file" not in section:
+        errors.append(
+            "ensemble: nothing to do; declare how the sets are selected from the "
+            "calibration ('keep' and/or 'threshold') or the 'file' holding them."
+        )
+    out["selects"] = selects
     return out
 
 
@@ -2185,7 +2698,7 @@ def _validate_actions(config: dict, base: Path, errors: list[str]) -> dict:
             "{glacier_evolution: {method: delta_h, lookup_tables: <dir>}}."
         )
         return {}
-    _check_keys(section, {"glacier_evolution"}, "actions", errors)
+    _check_keys(section, {"glacier_evolution", "snow_to_ice"}, "actions", errors)
 
     out: dict[str, Any] = {}
     glacier_evolution = section.get("glacier_evolution")
@@ -2193,6 +2706,9 @@ def _validate_actions(config: dict, base: Path, errors: list[str]) -> dict:
         out["glacier_evolution"] = _validate_glacier_evolution(
             glacier_evolution, base, errors
         )
+    snow_to_ice = section.get("snow_to_ice")
+    if snow_to_ice is not None and snow_to_ice is not False:
+        out["snow_to_ice"] = _validate_snow_to_ice(snow_to_ice, errors)
     return out
 
 
@@ -2255,24 +2771,78 @@ def _validate_glacier_evolution(spec: Any, base: Path, errors: list[str]) -> dic
     if land_cover is not None:
         out["land_cover"] = land_cover
 
-    month = spec.get("update_month")
+    month = _get_month(spec, "update_month", where, errors)
     if month is not None:
-        if isinstance(month, bool) or not isinstance(month, (str, int)):
-            errors.append(
-                f"{where}.update_month: expected a month name or number (1-12), "
-                f"got {month!r}."
-            )
-        elif isinstance(month, int) and not 1 <= month <= 12:
-            errors.append(
-                f"{where}.update_month: expected a number in 1-12, got {month}."
-            )
-        elif isinstance(month, str) and month.capitalize() not in _MONTH_NAMES:
-            errors.append(
-                f"{where}.update_month: unknown month '{month}'; expected an "
-                "English month name or a number in 1-12."
-            )
+        out["update_month"] = month
+
+    return out
+
+
+def _get_month(spec: dict, key: str, where: str, errors: list[str]) -> str | int | None:
+    """A month given by its English name or its number (1-12)."""
+    month = spec.get(key)
+    if month is None:
+        return None
+    if isinstance(month, bool) or not isinstance(month, (str, int)):
+        errors.append(
+            f"{where}.{key}: expected a month name or number (1-12), got {month!r}."
+        )
+    elif isinstance(month, int) and not 1 <= month <= 12:
+        errors.append(f"{where}.{key}: expected a number in 1-12, got {month}.")
+    elif isinstance(month, str) and month.capitalize() not in _MONTH_NAMES:
+        errors.append(
+            f"{where}.{key}: unknown month '{month}'; expected an English month "
+            "name or a number in 1-12."
+        )
+    else:
+        return month
+    return None
+
+
+def _validate_snow_to_ice(spec: Any, errors: list[str]) -> dict:
+    """Validate 'actions.snow_to_ice' (the yearly snow-to-ice transformation)."""
+    where = "actions.snow_to_ice"
+    out: dict[str, Any] = {
+        "land_cover": ["glacier"],
+        "update_month": "September",
+        "update_day": 30,
+    }
+    if spec is True or spec == {}:
+        return out  # the defaults
+    if not isinstance(spec, dict):
+        errors.append(
+            f"{where}: expected a mapping (land_cover, update_month, update_day) "
+            "or 'true' for the defaults."
+        )
+        return out
+    _check_keys(spec, set(out), where, errors)
+
+    land_cover = spec.get("land_cover")
+    if land_cover is not None:
+        if isinstance(land_cover, str):
+            out["land_cover"] = [land_cover]
+        elif (
+            isinstance(land_cover, list)
+            and land_cover
+            and all(isinstance(name, str) for name in land_cover)
+        ):
+            out["land_cover"] = list(land_cover)
         else:
-            out["update_month"] = month
+            errors.append(
+                f"{where}.land_cover: expected a glacier land cover name or a list "
+                f"of them, got {land_cover!r}."
+            )
+
+    month = _get_month(spec, "update_month", where, errors)
+    if month is not None:
+        out["update_month"] = month
+
+    day = spec.get("update_day")
+    if day is not None:
+        if isinstance(day, bool) or not isinstance(day, int) or not 1 <= day <= 31:
+            errors.append(f"{where}.update_day: expected a day in 1-31, got {day!r}.")
+        else:
+            out["update_day"] = day
 
     return out
 
@@ -2423,6 +2993,7 @@ def _validate_config(config: dict, base: Path, errors: list[str]) -> dict:
         "data_parameters": _validate_data_parameters(config, errors),
         "actions": _validate_actions(config, base, errors),
         "calibration": _validate_calibration(config, errors),
+        "ensemble": _validate_ensemble(config, errors),
     }
     cfg["prevah"] = _validate_prevah(config, cfg, errors)
     cfg["parameters"], cfg["parameter_ranges"] = _validate_parameters(config, errors)
@@ -2438,6 +3009,19 @@ def _validate_config(config: dict, base: Path, errors: list[str]) -> dict:
         if cfg["periods"] is not None and cfg["periods"].calibration is None:
             errors.append(
                 "calibration: declare a calibration period in the 'periods' " "section."
+            )
+
+    if cfg["ensemble"] is not None:
+        if cfg["ensemble"]["selects"] and cfg["calibration"] is None:
+            errors.append(
+                "ensemble: the sets are selected out of a calibration; add a "
+                "'calibration' section, or declare only the 'file' holding the "
+                "sets to run."
+            )
+        if cfg["observations"] is None and cfg["ensemble"]["metrics"]:
+            errors.append(
+                "ensemble.metrics: an 'observations' section is required to "
+                "score the sets."
             )
 
     output = config.get("output")
@@ -3002,6 +3586,7 @@ def _build_project(
         hydro_units=hydro_units,
         catchment=catchment,
         calibration=calibration,
+        ensemble=cfg["ensemble"],
         base_dir=cfg["base_dir"],
         actions=actions,
         gauges=gauges,
@@ -3074,29 +3659,78 @@ def _build_actions(cfg_actions: dict, model: Model, errors: list[str]) -> list:
     """
     actions: list = []
     glacier_evolution = (cfg_actions or {}).get("glacier_evolution")
-    if glacier_evolution is None:
-        return actions
+    if glacier_evolution is not None:
+        action = _build_glacier_evolution(glacier_evolution, model, errors)
+        if action is not None:
+            actions.append(action)
 
+    snow_to_ice = (cfg_actions or {}).get("snow_to_ice")
+    if snow_to_ice is not None:
+        actions.extend(_build_snow_to_ice(snow_to_ice, model, errors))
+
+    return actions
+
+
+def _build_snow_to_ice(spec: dict, model: Model, errors: list[str]) -> list:
+    """Build one yearly snow-to-ice transformation action per glacier cover."""
+    where = "actions.snow_to_ice"
+    if model.options.get("glacier_infinite_storage"):
+        errors.append(
+            f"{where}: the snow is added to the glacier ice, which an infinite ice "
+            "storage cannot hold; set model.options.glacier_infinite_storage to "
+            "false."
+        )
+        return []
+
+    glaciers = [
+        name
+        for name, kind in zip(model.land_cover_names, model.land_cover_types)
+        if kind == "glacier"
+    ]
+    unknown = [name for name in spec["land_cover"] if name not in glaciers]
+    if unknown:
+        declared = ", ".join(glaciers) if glaciers else "none"
+        errors.append(
+            f"{where}.land_cover: {', '.join(unknown)} is not a glacier land cover "
+            f"of the model (glacier covers: {declared})."
+        )
+        return []
+
+    import hydrobricks.actions as hb_actions
+
+    return [
+        hb_actions.ActionGlacierSnowToIceTransformation(
+            update_month=spec["update_month"],
+            update_day=spec["update_day"],
+            land_cover=land_cover,
+        )
+        for land_cover in spec["land_cover"]
+    ]
+
+
+def _build_glacier_evolution(spec: dict, model: Model, errors: list[str]):
+    """Build the glacier evolution action (a precomputed lookup table)."""
+    glacier_evolution = spec
     if not any(kind == "glacier" for kind in model.land_cover_types):
         errors.append(
             "actions.glacier_evolution: the model declares no glacier land "
             "cover; add one (model.options.land_cover_types) or drop the action."
         )
-        return actions
+        return None
     if model.options.get("glacier_infinite_storage"):
         errors.append(
             "actions.glacier_evolution: the glacier evolution tracks the ice "
             "volume, which an infinite ice storage cannot hold; set "
             "model.options.glacier_infinite_storage to false."
         )
-        return actions
+        return None
     if glacier_evolution["land_cover"] not in model.land_cover_names:
         errors.append(
             f"actions.glacier_evolution.land_cover: unknown land cover "
             f"'{glacier_evolution['land_cover']}'; the model declares "
             f"{', '.join(model.land_cover_names)}."
         )
-        return actions
+        return None
 
     import hydrobricks.actions as hb_actions
 
@@ -3111,6 +3745,4 @@ def _build_actions(cfg_actions: dict, model: Model, errors: list[str]) -> list:
         filename_volume=glacier_evolution["filename_volume"],
         update_month=glacier_evolution["update_month"],
     )
-    actions.append(action)
-
-    return actions
+    return action

@@ -74,6 +74,22 @@ class Flux {
     }
 
     /**
+     * Get the water amount that left the source container, before the weighting by
+     * the unit area and land cover fractions (the inverse of UpdateFlux). The amount
+     * of a flux to the outlet is weighted by the unit area fraction; a process that
+     * books what its container delivered must use this one.
+     *
+     * @return the unweighted water amount of the flux (the weighted one if the
+     * fraction is nil, nothing being recoverable then).
+     */
+    [[nodiscard]] double GetUnweightedAmount() const {
+        if (_fractionTotal < 1.0 && _fractionTotal > 0.0) {
+            return _amount / _fractionTotal;
+        }
+        return _amount;
+    }
+
+    /**
      * Check if the flux is a forcing.
      *
      * @return true if the flux is a forcing.

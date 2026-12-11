@@ -628,7 +628,9 @@ void ModelBuilder::BuildHydroUnitBricksFluxes(SettingsModel& modelSettings, Hydr
                     for (auto& lateralConnection : unit->GetLateralConnections()) {
                         HydroUnit* receiver = lateralConnection->GetReceiver();
 
-                        if (output.fluxType == ContentType::Snow) {
+                        // Snow, and the liquid water of a snowpack moving with its snow, go to the receiving
+                        // snowpacks (a snowpack routes incoming water to its liquid water container).
+                        if (output.fluxType == ContentType::Snow || output.fluxType == ContentType::Water) {
                             for (auto& targetBrick : receiver->GetSnowpacks()) {
                                 std::unique_ptr<Flux> fluxPtr;
                                 if (output.isInstantaneous) {

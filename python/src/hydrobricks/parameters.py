@@ -157,6 +157,28 @@ PROCESS_PARAM_SPECS: dict[str, list[ParamSpec]] = {
             mandatory=True,
         )
     ],
+    # Non-linear reservoir outflow: k * S * (S / S_max)^(n - 1). The response factor
+    # shares the linear outflow's name, so a model's aliases and transforms of it
+    # hold whichever of the two outflows is used.
+    "outflow:power_law": [
+        ParamSpec(
+            name="response_factor",
+            unit="1/d",
+            aliases=[],
+            min=0.0001,
+            max=1,
+            mandatory=True,
+        ),
+        ParamSpec(
+            name="outflow_exponent",
+            unit="-",
+            aliases=[],
+            min=1,
+            max=6,
+            default=1.0,
+            mandatory=False,
+        ),
+    ],
     # Linear reservoir outflow above a storage threshold (PREVAH surface runoff:
     # Q0 = K0 * (SUZ - SGRLUZ)). The response factor carries a distinct name so the
     # process can share a brick with an 'outflow:linear'.
@@ -1035,6 +1057,36 @@ PROCESS_PARAM_SPECS: dict[str, list[ParamSpec]] = {
             min=-1,
             max=50000,
             default=20000,
+            mandatory=False,
+        ),
+    ],
+    # Gravitational snow transport of wflow_sbm (Wflow.jl lateral_snow_transport!).
+    "transport:snow_wflow": [
+        ParamSpec(
+            name="max_fraction",
+            unit="-",
+            aliases=["snow_wflow_max_fraction"],
+            min=0,
+            max=1,
+            default=0.5,
+            mandatory=False,
+        ),
+        ParamSpec(
+            name="reference_slope",
+            unit="°",
+            aliases=["snow_wflow_reference_slope"],
+            min=30,
+            max=89,
+            default=80,
+            mandatory=False,
+        ),
+        ParamSpec(
+            name="reference_swe",
+            unit="mm",
+            aliases=["snow_wflow_reference_swe"],
+            min=100,
+            max=20000,
+            default=10000,
             mandatory=False,
         ),
     ],

@@ -171,6 +171,36 @@ def test_discharge_skill_scores_in_transformed_space():
     )
 
 
+def test_discharge_skill_averages_several_transforms():
+    pytest.importorskip("HydroErr")
+    import hydrobricks.trainer as trainer
+    from hydrobricks.evaluation.metrics import evaluate
+
+    s = trainer.SpotpySetup.__new__(trainer.SpotpySetup)
+    s.obj_func = "kge_2012"
+    s.transforms = [DischargeTransform.from_spec(t) for t in ("none", "power(0.2)")]
+    s.transform = s.transforms[0]
+    expected = np.mean(
+        [evaluate(*t.transform_pair(_SIM, _OBS), "kge_2012") for t in s.transforms]
+    )
+    assert s._discharge_skill(_SIM, _OBS) == pytest.approx(expected)
+    assert expected != pytest.approx(evaluate(_SIM, _OBS, "kge_2012"))
+
+
+def test_project_calibration_accepts_a_list_of_transforms():
+    from hydrobricks.project import _validate_calibration
+
+    errors = []
+    combined = {"calibration": {"transform": ["none", "power(0.2)"]}}
+    _validate_calibration(combined, errors)
+    assert errors == []
+    _validate_calibration({"calibration": {"transform": ["none", "bogus(1)"]}}, errors)
+    assert len(errors) == 1
+    errors.clear()
+    _validate_calibration({"calibration": {"transform": []}}, errors)
+    assert len(errors) == 1
+
+
 def test_discharge_skill_transform_feeds_custom_callable():
     import hydrobricks.trainer as trainer
 

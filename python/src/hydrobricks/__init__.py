@@ -53,6 +53,7 @@ from hydrobricks._optional import (  # Availability flags; Lazy-loaded modules
     xrs,
 )
 from hydrobricks.catchment import Catchment
+from hydrobricks.ensemble import EnsembleRun, ParameterEnsemble, run_ensemble
 from hydrobricks.evaluation import (
     AuxiliaryObservation,
     DischargeObservations,
@@ -108,6 +109,10 @@ __all__ = (
     "DischargeTransform",
     "evaluate",
     "evaluate_periods",
+    # Parameter uncertainty (ensembles of parameter sets)
+    "ParameterEnsemble",
+    "EnsembleRun",
+    "run_ensemble",
     # Project file loader
     "load_project",
     "Project",

@@ -65,7 +65,7 @@ from typing import Any
 import yaml
 
 from hydrobricks._exceptions import ConfigurationError, ModelError
-from hydrobricks.models.model import Model
+from hydrobricks.models.model import SNOW_DEFAULTS, Model
 
 _SPEC_KEYS = {
     "name",
@@ -75,15 +75,12 @@ _SPEC_KEYS = {
     "aliases",
     "constraints",
 }
+# The options a structure file may set: the snow options every model shares, plus
+# the snow switch, the glacier snow-to-ice process and the forest interception.
 _SNOW_OPTION_DEFAULTS: dict[str, Any] = {
     "with_snow": True,
-    "snow_melt_process": "melt:degree_day",
+    **SNOW_DEFAULTS,
     "snow_ice_transformation": None,
-    "snow_redistribution": None,
-    "snow_water_retention_process": None,
-    "snow_refreezing_process": None,
-    "snow_sublimation_process": None,
-    "rain_to_snowpack": False,
     "forest_interception": False,
 }
 _BRICK_KEYS = {

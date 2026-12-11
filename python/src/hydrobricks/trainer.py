@@ -10,6 +10,7 @@ import numpy as np
 
 from hydrobricks._exceptions import ConfigurationError, DataError, ModelError
 from hydrobricks._optional import HAS_PATHOS, spotpy
+from hydrobricks._utils import run_model_once
 from hydrobricks.evaluation.metrics import (  # evaluate re-exported
     evaluate,
     is_error_metric,
@@ -107,7 +108,7 @@ class SpotpySetup:
         discharge: DischargeObservations | list[DischargeObservations] | None = None,
         warmup: int | None = None,
         obj_func: str | Callable[[np.ndarray, np.ndarray], float] | None = None,
-        transform: DischargeTransform | str | dict | Callable | None = None,
+        transform: DischargeTransform | str | dict | Callable | list | None = None,
         dump_outputs: bool = False,
         dump_forcing: bool = False,
         dump_dir: str = "",
@@ -171,7 +172,10 @@ class SpotpySetup:
             :class:`~hydrobricks.evaluation.transforms.DischargeTransform`, a string, a
             dict, or a callable. Applies to the discharge objective only — never to
             the auxiliary ``extra_observations`` signals. A callable ``obj_func``
-            also receives the transformed series. Default: None (untransformed).
+            also receives the transformed series. A list of them makes the objective
+            the mean of the discharge metric over the transforms (e.g. ``['none',
+            'power(0.2)']``, the high and the low flows together; Garcia et al.,
+            2017). Default: None (untransformed).
         dump_outputs
             If True, save all simulation outputs to disk. Default: False
         dump_forcing
@@ -277,7 +281,19 @@ class SpotpySetup:
         # Discharge transformation for the discharge objective (identity when
         # transform is None). Coerced here so an invalid spec fails at setup time,
         # not on the first evaluation. Picklable, so it travels to workers.
-        self.transform = DischargeTransform.from_spec(transform)
+        # A list of transforms: the discharge skill is averaged over them.
+        if isinstance(transform, (list, tuple)):
+            if not transform:
+                raise ConfigurationError(
+                    "The list of discharge transforms is empty.",
+                    item_name="transform",
+                    item_value=transform,
+                    reason="Expected at least one transform",
+                )
+            self.transforms = [DischargeTransform.from_spec(t) for t in transform]
+        else:
+            self.transforms = [DischargeTransform.from_spec(transform)]
+        self.transform = self.transforms[0]
 
         # Validate and store the (optional) auxiliary-observation configuration.
         self._validate_and_set_extra_observations(
@@ -1086,12 +1102,9 @@ class SpotpySetup:
             logger.debug(f"  Model {model_idx}: running simulation")
 
             try:
-                if self.random_forcing:
-                    logger.debug("    Applying random forcing operations")
-                    forcing.apply_operations(params, apply_to_all=False)
-                    model.run(parameters=params, forcing=forcing)
-                else:
-                    model.run(parameters=params)
+                # Shared with the ensemble runs (hydrobricks.ensemble), so that
+                # the way a parameter set reaches the model is defined once.
+                run_model_once(model, params, forcing, respatialize=self.random_forcing)
                 subbasin = (
                     self._obs_subbasins[model_idx]
                     if model_idx < len(self._obs_subbasins)
@@ -1260,9 +1273,19 @@ class SpotpySetup:
         already follow "higher is better".
 
         The discharge transform (if any) is applied to both series first, so the
-        metric is computed in transformed space.
+        metric is computed in transformed space; with several transforms, the skill is
+        the mean over them.
         """
-        sim, obs = self.transform.transform_pair(sim, obs)
+        transforms = self._discharge_transforms()
+        skills = [self._skill(*t.transform_pair(sim, obs)) for t in transforms]
+        return skills[0] if len(skills) == 1 else float(np.mean(skills))
+
+    def _discharge_transforms(self) -> list[DischargeTransform]:
+        """The transforms the discharge skill is averaged over (one usually)."""
+        return getattr(self, "transforms", None) or [self.transform]
+
+    def _skill(self, sim: np.ndarray, obs: np.ndarray) -> float:
+        """The discharge skill of (already transformed) series."""
         if not self.obj_func:
             return spotpy.objectivefunctions.kge_non_parametric(obs, sim)
         if isinstance(self.obj_func, str):
@@ -1362,11 +1385,14 @@ class SpotpySetup:
         if self.normalize and isinstance(self.obj_func, str):
             # Score (and benchmark) the discharge term in transformed space, like
             # _discharge_skill does.
-            q_sim, q_obs = self.transform.transform_pair(
-                combined[:q_len], obs_combined[:q_len]
-            )
-            q_value = evaluate(q_sim, q_obs, self.obj_func)
-            q_term = self._oriented_term(q_value, self.obj_func, q_obs)
+            q_terms = []
+            for transform in self._discharge_transforms():
+                q_sim, q_obs = transform.transform_pair(
+                    combined[:q_len], obs_combined[:q_len]
+                )
+                q_value = evaluate(q_sim, q_obs, self.obj_func)
+                q_terms.append(self._oriented_term(q_value, self.obj_func, q_obs))
+            q_term = float(np.mean(q_terms))
         else:
             q_term = q_skill
         combined_skill = self.discharge_weight * q_term + sum(
@@ -1514,7 +1540,7 @@ def calibrate_from_factory(
     allow_changing: list[str] | None = None,
     warmup: int | None = None,
     obj_func: str | Callable[[np.ndarray, np.ndarray], float] | None = None,
-    transform: DischargeTransform | str | dict | Callable | None = None,
+    transform: DischargeTransform | str | dict | Callable | list | None = None,
     dump_outputs: bool = False,
     dump_forcing: bool = False,
     dump_dir: str = "",

@@ -130,7 +130,56 @@ def test_cli_run(tmp_path, capsys):
     assert (tmp_path / "output" / "results.nc").is_file()
 
 
-def write_study_file(tmp_path):
+def test_cli_run_with_parameter_sets(tmp_path, capsys):
+    """--parameter-sets runs an ensemble of sets and writes the band."""
+    project_file = write_project_file(tmp_path)
+    sets_file = tmp_path / "sets.csv"
+    sets_file.write_text("set_id,a_snow,A\n0,2.5,180\n1,4.5,320\n", encoding="utf-8")
+
+    assert main(["run", str(project_file), "--parameter-sets", str(sets_file)]) == 0
+    out = capsys.readouterr().out
+    assert "2 parameter set(s) run, 0 skipped" in out
+    assert "Score spread over the parameter sets" in out
+    assert "Observations inside the 5-95 % band" in out
+    ensemble_dir = tmp_path / "output" / "ensemble"
+    assert (ensemble_dir / "parameter_sets.csv").is_file()
+    assert (ensemble_dir / "quantiles.csv").is_file()
+
+
+def test_cli_run_parameter_sets_on_workers(tmp_path, capsys):
+    project_file = write_project_file(tmp_path)
+    sets_file = tmp_path / "sets.csv"
+    sets_file.write_text(
+        "set_id,a_snow,A\n0,2.5,180\n1,4.5,320\n2,3.5,250\n", encoding="utf-8"
+    )
+    args = ["run", str(project_file), "--parameter-sets", str(sets_file)]
+
+    assert main([*args, "--workers", "2"]) == 0
+    assert "3 parameter set(s) run, 0 skipped" in capsys.readouterr().out
+    assert main([*args, "--workers", "0"]) == 2
+    assert "--workers must be 1 or more" in capsys.readouterr().err
+
+
+def test_cli_run_parameter_sets_with_plot(tmp_path, capsys):
+    matplotlib = pytest.importorskip("matplotlib")
+    matplotlib.use("Agg")
+    project_file = write_project_file(tmp_path)
+    sets_file = tmp_path / "sets.csv"
+    sets_file.write_text("set_id,a_snow,A\n0,2.5,180\n1,4.5,320\n", encoding="utf-8")
+    args = ["run", str(project_file), "--parameter-sets", str(sets_file), "--plot"]
+
+    assert main(args) == 0
+    assert "band figures: band_" in capsys.readouterr().out
+    assert list((tmp_path / "output" / "ensemble").glob("band_*.png"))
+
+
+def test_cli_run_ensemble_without_a_section(tmp_path, capsys):
+    project_file = write_project_file(tmp_path)
+    assert main(["run", str(project_file), "--ensemble"]) == 2
+    assert "declares no 'ensemble' section" in capsys.readouterr().err
+
+
+def write_study_file(tmp_path, ensemble=""):
     study_file = tmp_path / "study.yaml"
     study_file.write_text(
         f"""
@@ -169,7 +218,7 @@ base:
     algorithm: mc
     repetitions: 2
     parameters: [a_snow, A]
-matrix:
+{ensemble}matrix:
   objective: [nse, kge_2012]
 """,
         encoding="utf-8",
@@ -203,6 +252,21 @@ def test_cli_study_list_run_assess(tmp_path, capsys):
     assert "scores.csv" in out
     assert "validation period" in out
     assert (tmp_path / "study" / "results" / "scores.csv").exists()
+
+
+def test_cli_study_assess_ensemble(tmp_path, capsys):
+    """--ensemble aggregates the per-job ensembles and prints the score band."""
+    study_file = write_study_file(
+        tmp_path, ensemble="  ensemble: {keep: 2, threshold: -10}\n"
+    )
+    assert main(["study", "run", str(study_file), "--all"]) == 0
+    assert main(["study", "assess", str(study_file), "--ensemble"]) == 0
+    out = capsys.readouterr().out
+    assert "ensemble_scores.csv" in out
+    assert "Score band on the validation period" in out
+    assert "inside the 5-95 % band on the validation period (nominal 0.90)" in out
+    assert (tmp_path / "study" / "results" / "ensemble_scores.csv").exists()
+    assert (tmp_path / "study" / "results" / "ensemble_coverage.csv").exists()
 
 
 def test_cli_study_run_requires_job_or_all(tmp_path, capsys):

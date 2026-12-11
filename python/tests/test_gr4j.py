@@ -159,8 +159,12 @@ def _run_model(
     )
     forcing = _load_forcing(hydro_units, meteo_path)
 
+    # No snow: the reference runs are the plain GR4J (CemaNeige is the default).
     model = models.GR4J(
-        discrete=discrete, record_all=record_all, lumped_runoff=lumped_runoff
+        discrete=discrete,
+        record_all=record_all,
+        lumped_runoff=lumped_runoff,
+        snow_melt_process=None,
     )
     parameters = model.generate_parameters()
     parameters.set_values({"X1": X1, "X2": X2, "X3": X3, "X4": X4})
@@ -472,11 +476,14 @@ def _run_two_units(tmp_path: Path, n_days: int, X2=-1.0, **model_options) -> tup
             gradient=-0.6,
         )
 
+    model_options.setdefault("snow_melt_process", None)
     model = models.GR4J(record_all=True, **model_options)
     parameters = model.generate_parameters()
     parameters.set_values({"X1": 300, "X2": X2, "X3": 90, "X4": 1.7})
     if model_options.get("snow_melt_process") == "melt:cemaneige":
         parameters.set_values({"Kf": 3.5, "Cn": 300})
+    elif model_options.get("snow_melt_process") == "melt:degree_day":
+        parameters.set_values({"a_snow": 3.5})
     model.setup(
         spatial_structure=hydro_units,
         output_path=str(tmp_path),
@@ -590,3 +597,106 @@ def test_gr4j_cemaneige_without_tmin_tmax_raises(tmp_path):
     )
     with pytest.raises(hb.ModelError):
         model.run(parameters=parameters, forcing=forcing)
+
+
+# ---------------------------------------------------------------------------
+# Glacier covers (GSM)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("model_class", [models.GR4J, models.GR6J])
+@pytest.mark.parametrize(
+    "snow_melt, ice_melt",
+    [
+        ("melt:degree_day", "melt:degree_day"),
+        ("melt:temperature_index", "melt:temperature_index"),
+        # CemaNeige describes a snowpack: the ice melts by degree-day.
+        ("melt:cemaneige", "melt:degree_day"),
+    ],
+)
+def test_gr_glacier_cover_structure(model_class, snow_melt, ice_melt):
+    model = model_class(
+        land_cover_types=["glacier", "open"],  # the soil cover need not be first
+        land_cover_names=["glacier", "ground"],
+        snow_melt_process=snow_melt,
+    )
+    glacier = model.structure["glacier"]
+    assert glacier["processes"]["melt"]["kind"] == ice_melt
+    assert glacier["processes"]["melt"]["target"] == "glacier_area_icemelt_storage"
+    # The GR stores belong to the soil cover, not to the glacier.
+    assert model.structure["ground"]["processes"]["throughfall"]["target"] == (
+        "production_store"
+    )
+    assert model.structure["glacier_area_icemelt_storage"]["attach_to"] == "subbasin"
+
+    parameters = model.generate_parameters()
+    assert parameters.has("k_snow") and parameters.has("k_ice")
+    assert parameters.has("a_ice") or parameters.has("r_ice")
+
+
+def test_gr_glacier_needs_snow():
+    with pytest.raises(hb.ConfigurationError) as excinfo:
+        models.GR4J(
+            snow_melt_process=None,
+            land_cover_types=["open", "glacier"],
+            land_cover_names=["ground", "glacier"],
+        )
+    assert "needs a snow melt process" in str(excinfo.value)
+
+
+def test_gr_lumped_runoff_keeps_glaciers_on_the_units():
+    model = models.GR4J(
+        land_cover_types=["open", "glacier"],
+        land_cover_names=["ground", "glacier"],
+        snow_melt_process="melt:degree_day",
+        lumped_runoff=True,
+    )
+    assert model.structure["glacier"]["attach_to"] == "hydro_unit"
+    assert model.structure["ground"]["attach_to"] == "hydro_unit"
+    assert model.structure["production_store"]["attach_to"] == "subbasin"
+    assert model.structure["glacier_area_icemelt_storage"]["attach_to"] == "subbasin"
+
+
+def test_gr_without_glacier_is_unchanged():
+    model = models.GR4J(snow_melt_process="melt:degree_day")
+    assert not any(key.startswith("glacier") for key in model.structure)
+    assert "k_ice" not in model.generate_parameters().get_model_parameters().to_string()
+
+
+def test_gr4j_snow_water_retention_closes_water_balance(tmp_path):
+    """The shared snow options (water retention, refreezing, rain to the snowpack)
+    also apply to GR4J."""
+    model, forcing = _run_two_units(
+        tmp_path,
+        _N_2Y,
+        X2=0.0,
+        snow_melt_process="melt:degree_day",
+        snow_water_retention_process="outflow:snow_holding",
+        snow_refreezing_process="refreeze:degree_day",
+        rain_to_snowpack=True,
+    )
+    labels = str(model.settings.get_structure())
+    assert "snow_holding" in labels and "refreeze" in labels
+    q = model.get_outlet_discharge()
+    assert np.all(q >= 0.0) and np.any(q > 0)
+    balance = (
+        model.get_total_outlet_discharge()
+        + model.get_total_et()
+        + model.get_total_water_storage_changes()
+        + model.get_total_snow_storage_changes()
+        - forcing.get_total_precipitation()
+    )
+    assert balance == pytest.approx(0, abs=1e-5)
+
+
+@pytest.mark.parametrize("model_class", [models.GR4J, models.GR6J])
+def test_gr_cemaneige_is_the_default_snow(model_class):
+    """GR4J and GR6J run with CemaNeige unless the snow is turned off."""
+    model = model_class()
+    assert model.options["snow_melt_process"] == "melt:cemaneige"
+    parameters = model.generate_parameters()
+    for alias in ("Kf", "CTG", "Tmelt", "Cn"):
+        assert parameters.has(alias)
+    no_snow = model_class(snow_melt_process=None)
+    assert not any(key.endswith("_snowpack") for key in no_snow.structure)
+    assert not no_snow.generate_parameters().has("Kf")

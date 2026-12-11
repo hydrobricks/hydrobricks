@@ -190,7 +190,79 @@ class SnowpackModelWithAspect : public ::testing::Test {
     void TearDown() override {
         // RAII via unique_ptr
     }
+
+    // Run a single hydro unit with the given aspect class and return the outlet discharge.
+    axd RunSingleUnit(const string& aspectClass, float factorNorth = 2.0f) {
+        SettingsBasin basinSettings;
+        basinSettings.AddHydroUnit(1, 100);
+        basinSettings.SelectUnit(0);
+        basinSettings.AddHydroUnitPropertyString("aspect_class", aspectClass);
+
+        _model.SelectHydroUnitBrick("snowpack");
+        _model.SelectProcess("melt");
+        _model.SetProcessParameterValue("degree_day_factor_n", factorNorth);
+
+        Subbasin subbasin;
+        EXPECT_TRUE(subbasin.Initialize(basinSettings));
+
+        ModelHydro model(&subbasin);
+        EXPECT_TRUE(model.Initialize(_model, basinSettings));
+        EXPECT_TRUE(model.IsValid());
+
+        auto precipData = std::make_unique<TimeSeriesDataRegular>(GetMJD(2020, 1, 1), GetMJD(2020, 1, 10), 1,
+                                                                  TimeUnit::Day);
+        precipData->SetValues({0.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 0.0});
+        auto precip = std::make_unique<TimeSeriesUniform>(VariableType::Precipitation);
+        precip->SetData(std::move(precipData));
+
+        auto tempData = std::make_unique<TimeSeriesDataRegular>(GetMJD(2020, 1, 1), GetMJD(2020, 1, 10), 1,
+                                                                TimeUnit::Day);
+        tempData->SetValues({-2.0, -1.0, -1.0, 1.0, 2.0, 3.0, 4.0, 5.0, 8.0, 9.0});
+        auto temp = std::make_unique<TimeSeriesUniform>(VariableType::Temperature);
+        temp->SetData(std::move(tempData));
+
+        EXPECT_TRUE(model.AddTimeSeries(std::move(precip)));
+        EXPECT_TRUE(model.AddTimeSeries(std::move(temp)));
+        EXPECT_TRUE(model.AttachTimeSeriesToHydroUnits());
+        EXPECT_TRUE(model.Run());
+
+        return model.GetLogger()->GetOutletDischarge();
+    }
 };
+
+TEST_F(SnowpackModelWithAspect, DegreeDayAspectFlatUsesEastWestFactor) {
+    axd flat = RunSingleUnit("FLAT");
+    axd east = RunSingleUnit("E");
+
+    ASSERT_EQ(flat.size(), east.size());
+    for (int j = 0; j < flat.size(); ++j) {
+        EXPECT_NEAR(flat[j], east[j], 0.000001);
+    }
+}
+
+TEST_F(SnowpackModelWithAspect, DegreeDayAspectIntercardinalUsesMeanFactor) {
+    // NE with n=2 and ew=3 must behave like N with n=2.5.
+    axd northEast = RunSingleUnit("NE");
+    axd northMean = RunSingleUnit("N", 2.5f);
+
+    ASSERT_EQ(northEast.size(), northMean.size());
+    for (int j = 0; j < northEast.size(); ++j) {
+        EXPECT_NEAR(northEast[j], northMean[j], 0.000001);
+    }
+}
+
+TEST_F(SnowpackModelWithAspect, DegreeDayAspectInvalidClassThrows) {
+    SettingsBasin basinSettings;
+    basinSettings.AddHydroUnit(1, 100);
+    basinSettings.SelectUnit(0);
+    basinSettings.AddHydroUnitPropertyString("aspect_class", "UP");
+
+    Subbasin subbasin;
+    EXPECT_TRUE(subbasin.Initialize(basinSettings));
+
+    ModelHydro model(&subbasin);
+    EXPECT_FALSE(model.Initialize(_model, basinSettings));
+}
 
 TEST_F(SnowpackModelWithAspect, DegreeDayAspect) {
     SettingsBasin basinSettings;

@@ -443,6 +443,72 @@ def test_socont_power_law_percolation_off_matches_one_layer(tmp_path):
     np.testing.assert_allclose(no_percolation, one_layer, rtol=1e-10, atol=1e-12)
 
 
+def test_socont_power_law_slow_outflow_parameters():
+    socont = models.Socont(slow_outflow="outflow:power_law")
+    parameters = socont.generate_parameters()
+    assert parameters.has("slow_exp")
+    assert parameters.has("k_slow_1")
+
+
+def test_socont_unknown_slow_outflow_raises():
+    with pytest.raises(hb.ConfigurationError):
+        models.Socont(slow_outflow="outflow:unknown")
+
+
+def test_socont_power_law_slow_outflow_exponent_one_matches_linear(tmp_path):
+    linear, _, _ = _run_socont_sitter(tmp_path / "lin", {"lp": 0.5})
+    power, _, balance = _run_socont_sitter(
+        tmp_path / "pow",
+        {"lp": 0.5, "slow_exp": 1.0},
+        slow_outflow="outflow:power_law",
+    )
+    assert balance == pytest.approx(0, abs=1e-8)
+    np.testing.assert_allclose(power, linear, rtol=1e-6, atol=1e-8)
+
+
+def test_socont_power_law_slow_outflow_closes_water_balance(tmp_path):
+    linear, _, _ = _run_socont_sitter(tmp_path / "lin", {"lp": 0.5})
+    steep, _, balance = _run_socont_sitter(
+        tmp_path / "pow",
+        {"lp": 0.5, "slow_exp": 3.0},
+        slow_outflow="outflow:power_law",
+    )
+    assert balance == pytest.approx(0, abs=1e-8)
+    assert not np.allclose(linear, steep)
+
+
+def test_socont_routing_parameters():
+    socont = models.Socont(routing="routing:hbv")
+    assert "routing" in socont.structure
+    assert all(
+        process.get("target") != "outlet"
+        for name, brick in socont.structure.items()
+        if name != "routing" and brick.get("attach_to") == "hydro_unit"
+        for process in brick["processes"].values()
+    )
+    parameters = socont.generate_parameters()
+    assert "maxbas" in parameters.parameters["aliases"].sum()
+
+
+def test_socont_unknown_routing_raises():
+    with pytest.raises(hb.ConfigurationError):
+        models.Socont(routing="routing:unknown")
+
+
+def test_socont_routing_delays_and_closes_water_balance(tmp_path):
+    direct, _, _ = _run_socont_sitter(tmp_path / "direct", {"lp": 0.5})
+    identity, _, _ = _run_socont_sitter(
+        tmp_path / "one", {"lp": 0.5, "maxbas": 1.0}, routing="routing:hbv"
+    )
+    routed, _, balance = _run_socont_sitter(
+        tmp_path / "routed", {"lp": 0.5, "maxbas": 4.0}, routing="routing:hbv"
+    )
+    assert balance == pytest.approx(0, abs=1e-8)
+    assert np.allclose(direct, identity, atol=1e-6)
+    # A smoother hydrograph: the same volume, a lower day-to-day variability.
+    assert np.diff(routed).std() < np.diff(direct).std()
+
+
 def test_socont_creation_with_surface_runoff():
     models.Socont(surface_runoff="linear_storage")
 
@@ -729,21 +795,75 @@ def test_snow_redistribution_frey_registers_parameters(kind):
 
 
 @pytest.mark.parametrize(
+    "kind, liquid_water, expected",
+    [
+        ("transport:snow_wflow", None, True),  # wflow moves the liquid water
+        ("transport:snow_slide", None, False),
+        ("transport:snow_redistribution_frey", None, False),
+        ("transport:snow_wflow", False, False),
+        ("transport:snow_slide", True, True),
+    ],
+)
+def test_snow_redistribution_liquid_water_option(kind, liquid_water, expected):
+    model = models.Socont(
+        snow_redistribution=kind,
+        snow_water_retention_process="outflow:snow_holding",
+        snow_redistribution_liquid_water=liquid_water,
+    )
+    assert ("snow_liquid_water" in str(model.settings.get_structure())) == expected
+
+
+def test_snow_redistribution_liquid_water_needs_retention():
+    """Without retention there is no liquid water: unset, the option is ignored;
+    set, it raises."""
+    model = models.Socont(snow_redistribution="transport:snow_wflow")
+    assert "snow_liquid_water" not in str(model.settings.get_structure())
+    with pytest.raises(hb.ConfigurationError, match="snow_water_retention_process"):
+        models.Socont(
+            snow_redistribution="transport:snow_wflow",
+            snow_redistribution_liquid_water=True,
+        )
+
+
+def test_snow_transport_wflow_registers_parameters():
+    """wflow's gravitational snow transport, with wflow's constants as defaults."""
+    parameters = models.Socont(snow_redistribution="transport:snow_wflow")
+    parameters = parameters.generate_parameters()
+    assert parameters.get("snow_wflow_max_fraction") == 0.5
+    assert parameters.get("snow_wflow_reference_slope") == 80
+    assert parameters.get("snow_wflow_reference_swe") == 10000
+
+
+@pytest.mark.parametrize(
     "kind",
     [
         "transport:snow_redistribution_frey",
         "transport:snow_redistribution_frey_dynamic",
+        "transport:snow_wflow",
     ],
 )
-def test_snow_redistribution_frey_closes_water_balance(kind):
+@pytest.mark.parametrize("liquid_water", [False, True])
+def test_snow_redistribution_frey_closes_water_balance(kind, liquid_water):
+    """Every snow transport conserves mass, also when the liquid water held in the
+    snowpack moves with the snow."""
     tmp_dir = tempfile.TemporaryDirectory()
 
+    options = {}
+    if liquid_water:
+        options = dict(
+            snow_water_retention_process="outflow:snow_holding",
+            rain_to_snowpack=True,
+            snow_redistribution_liquid_water=True,
+        )
     socont = models.Socont(
         soil_storage_nb=1,
         surface_runoff="linear_storage",
         snow_redistribution=kind,
         record_all=True,
+        **options,
     )
+    labels = str(socont.settings.get_structure())
+    assert ("snow_liquid_water" in labels) == liquid_water
 
     parameters = socont.generate_parameters()
     parameters.set_values({"a_snow": 3, "k_quick": 0.05, "A": 200, "k_slow": 0.001})
@@ -946,3 +1066,62 @@ def test_eval_with_period(tmp_path):
         socont.eval("nse", sim, warmup=10, period=period)
     with pytest.raises(hb.ConfigurationError):
         socont.eval("nse", sim, period=("2019-01-01", "2020-02-20"))
+
+
+# ---------------------------------------------------------------------------
+# Shared snow options
+# ---------------------------------------------------------------------------
+
+_SNOW_MODELS = [models.Socont, models.HBV96, models.PrevahUniBE, models.GR4J]
+_OPEN_GLACIER = dict(
+    land_cover_names=["open", "glacier"], land_cover_types=["open", "glacier"]
+)
+
+
+@pytest.mark.parametrize("model_class", _SNOW_MODELS + [models.GR6J])
+def test_models_declare_all_snow_options(model_class):
+    """Every model takes the same snow options, from the shared defaults."""
+    from hydrobricks.models.model import SNOW_DEFAULTS
+
+    assert set(SNOW_DEFAULTS) <= set(model_class().options)
+
+
+@pytest.mark.parametrize("model_class", _SNOW_MODELS)
+def test_no_snow_melt_process_means_no_snow(model_class):
+    kwargs = dict(snow_melt_process=None)
+    if model_class in (models.HBV96, models.PrevahUniBE):
+        # Their snow water retention, refreezing and rain routing need a snowpack.
+        kwargs.update(
+            snow_water_retention_process=None,
+            snow_refreezing_process=None,
+            rain_to_snowpack=False,
+        )
+    model = model_class(**kwargs)
+    assert not any(key.endswith("_snowpack") for key in model.structure)
+    structure = model.settings.get_structure()
+    assert "snowpack" not in str(structure)
+
+
+@pytest.mark.parametrize("model_class", _SNOW_MODELS)
+def test_glacier_without_snow_raises(model_class):
+    kwargs = dict(snow_melt_process=None, **_OPEN_GLACIER)
+    if model_class in (models.HBV96, models.PrevahUniBE):
+        kwargs.update(
+            snow_water_retention_process=None,
+            snow_refreezing_process=None,
+            rain_to_snowpack=False,
+        )
+    with pytest.raises(hb.ConfigurationError, match="needs a snow melt process"):
+        model_class(**kwargs)
+
+
+def test_degree_day_refreezing_accepts_seasonal_degree_day_melt():
+    """refreeze:degree_day pairs with any degree-day melt (as the C++ core checks)."""
+    model = models.HBV96(snow_melt_process="melt:degree_day_seasonal")
+    assert model.options["snow_refreezing_process"] == "refreeze:degree_day"
+
+
+def test_set_snow_defaults_rejects_unknown_options():
+    model = models.Socont()
+    with pytest.raises(ValueError):
+        model._set_snow_defaults(snow_melt="melt:degree_day")

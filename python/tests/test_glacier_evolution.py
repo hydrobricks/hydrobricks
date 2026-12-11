@@ -3,6 +3,7 @@ import tempfile
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import pytest
 
 import hydrobricks as hb
@@ -449,6 +450,63 @@ def test_initialize_glacier_cover_from_extent_matches_delta_h():
     assert np.allclose(reference_fractions, simple_fractions)
 
 
+def test_initial_ice_thickness_covers_merged_elevation_bands():
+    """With min_unit_area, the top elevation band can be merged into the band below,
+    leaving no hydro unit with its elevation. The glacier cells of that band must
+    still be counted, else the lookup table misses area that the glacier cover
+    holds ("glacier area fraction ... does not match the lookup table")."""
+    if not hb.HAS_RASTERIO:
+        return
+
+    def build():
+        catchment = hb.Catchment(
+            CATCHMENT_OUTLINE,
+            land_cover_types=["ground", "glacier"],
+            land_cover_names=["ground", "glacier"],
+        )
+        catchment.extract_dem(CATCHMENT_DEM)
+        catchment.discretize_by(
+            criteria=["elevation", "aspect"],
+            elevation_method="equal_intervals",
+            elevation_distance=100,
+            min_unit_area=5e5,
+        )
+        return catchment
+
+    reference = build()
+    hb.preprocessing.initialize_glacier_cover_from_extent(
+        reference, ice_thickness=GLACIER_ICE_THICKNESS
+    )
+    reference_fractions = reference.hydro_units.hydro_units[
+        ("fraction-glacier", "fraction")
+    ].to_numpy()
+
+    catchment = build()
+    # The merge removed the top band(s) from the hydro unit elevations.
+    elevations = catchment.hydro_units.hydro_units["elevation"].to_numpy()
+    assert elevations.max() + 50 < np.nanmax(catchment.dem_data)
+
+    glacier_df = (
+        hb.preprocessing.GlacierEvolutionDeltaH().compute_initial_ice_thickness(
+            catchment, ice_thickness=GLACIER_ICE_THICKNESS
+        )
+    )
+    fractions = catchment.hydro_units.hydro_units[
+        ("fraction-glacier", "fraction")
+    ].to_numpy()
+
+    _, mask = hb.preprocessing.glacier_cover.extract_ice_thickness_and_mask(
+        catchment, GLACIER_ICE_THICKNESS
+    )
+    full_area = (
+        np.count_nonzero((mask > 0) & (catchment.map_unit_ids > 0))
+        * catchment.get_dem_pixel_area()
+    )
+
+    assert glacier_df[("glacier_area", "m2")].sum() == pytest.approx(full_area)
+    assert np.allclose(fractions, reference_fractions)
+
+
 def test_initialize_glacier_cover_from_extent_from_shapefile():
     if not hb.HAS_RASTERIO:
         return
@@ -480,3 +538,193 @@ def test_initialize_glacier_cover_from_extent_requires_one_source():
             ice_thickness=GLACIER_ICE_THICKNESS,
             glacier_outline=GLACIER_OUTLINE,
         )
+
+
+def _setup_glacier_model(catchment, tmp_dir):
+    model = hb.models.Socont(
+        soil_storage_nb=2,
+        surface_runoff="linear_storage",
+        glacier_infinite_storage=False,
+        land_cover_types=["ground", "glacier"],
+        land_cover_names=["ground", "glacier"],
+    )
+    model.setup(
+        spatial_structure=catchment.hydro_units,
+        output_path=str(tmp_dir),
+        start_date="2010-01-01",
+        end_date="2010-12-31",
+    )
+    return model
+
+
+def test_add_action_raises_on_mismatched_glacier_lookup_table(tmp_path):
+    """A rejected action must not leave the model running without it (a static
+    glacier for a whole calibration, with only a logged error)."""
+    if not hb.HAS_RASTERIO:
+        return
+
+    catchment = _build_glacier_catchment()
+    ge = hb.preprocessing.GlacierEvolutionDeltaH()
+    ge.compute_initial_ice_thickness(
+        catchment, ice_thickness=GLACIER_ICE_THICKNESS, pixel_based_approach=False
+    )
+    ge.compute_lookup_table(nb_increments=20)
+
+    # A consistent table is accepted.
+    model = _setup_glacier_model(catchment, tmp_path)
+    action = actions.ActionGlacierEvolutionDeltaH()
+    action.load_from(ge)
+    assert model.add_action(action)
+
+    # A table whose initial area differs from the glacier cover is rejected.
+    ge.lookup_table_area[0, 0] *= 1.1
+    model = _setup_glacier_model(catchment, tmp_path)
+    action = actions.ActionGlacierEvolutionDeltaH()
+    action.load_from(ge)
+    with pytest.raises(hb.ModelError):
+        model.add_action(action)
+
+
+def test_bahr_mean_ice_thickness():
+    from hydrobricks.preprocessing.glacier_evolution_delta_h import (
+        bahr_mean_ice_thickness,
+    )
+
+    # V = 0.034 km3 for 1 km2: 34 m.
+    assert bahr_mean_ice_thickness(1e6) == pytest.approx(34.0)
+    # V = 0.034 * 10^1.375 km3 for 10 km2.
+    assert bahr_mean_ice_thickness(1e7) == pytest.approx(0.034 * 10**1.375 * 1e9 / 1e7)
+    assert bahr_mean_ice_thickness(0) == 0
+
+
+@pytest.mark.parametrize("pixel_based_approach", [True, False])
+def test_delta_h_from_glacier_outline(pixel_based_approach):
+    """The outline path estimates the thickness with Bahr et al. (1997) and works
+    with both approaches (it crashed with the default pixel_based_approach)."""
+    if not hb.HAS_RASTERIO:
+        return
+
+    from hydrobricks.preprocessing.glacier_evolution_delta_h import (
+        bahr_mean_ice_thickness,
+    )
+
+    catchment = _build_glacier_catchment()
+    ge = hb.preprocessing.GlacierEvolutionDeltaH()
+    glacier_df = ge.compute_initial_ice_thickness(
+        catchment,
+        glacier_outline=GLACIER_OUTLINE,
+        pixel_based_approach=pixel_based_approach,
+    )
+    areas = glacier_df[("glacier_area", "m2")].to_numpy().ravel()
+    thicknesses = glacier_df[("glacier_thickness", "m")].to_numpy().ravel()
+    total_area = areas.sum()
+    expected = bahr_mean_ice_thickness(total_area)
+    assert 50 < expected < 150  # ~100 m for the ~18 km2 of the Rhone glacier
+    assert np.allclose(thicknesses[areas > 0], expected)
+
+    ge.compute_lookup_table(catchment, nb_increments=20)
+    lookup_area = ge.lookup_table_area
+    lookup_volume = ge.lookup_table_volume
+    assert not np.isnan(lookup_area).any()
+    assert not np.isnan(lookup_volume).any()
+    assert lookup_area[0].sum() == pytest.approx(total_area)
+    assert lookup_volume[0].sum() == pytest.approx(total_area * expected, rel=1e-6)
+    assert lookup_volume[-1].sum() == 0
+    assert np.all(np.diff(lookup_volume.sum(axis=1)) <= 0)
+
+
+def test_delta_h_single_elevation_band():
+    """A glacier within a single band used to give NaN (zero elevation range) or an
+    infinite scaling factor (the small-glacier curve is 0 at the top)."""
+    hydro_units = hb.HydroUnits()
+    hydro_units.load_from_csv(
+        HYDRO_UNITS_SYNTH, column_elevation="elevation", column_area="area"
+    )
+    glacier_df = pd.DataFrame(
+        [[1650.0, 2500.0, 20.0, 1]],
+        columns=pd.MultiIndex.from_tuples(
+            [
+                ("elevation", "m"),
+                ("glacier_area", "m2"),
+                ("glacier_thickness", "m"),
+                ("hydro_unit_id", "-"),
+            ]
+        ),
+    )
+    ge = hb.preprocessing.GlacierEvolutionDeltaH(hydro_units)
+    ge.compute_lookup_table(glacier_df=glacier_df, update_width=False, nb_increments=10)
+
+    volume = ge.lookup_table_volume[:, 0]
+    assert not np.isnan(ge.lookup_table_area).any()
+    assert not np.isnan(volume).any()
+    # The volume decreases by equal increments down to 0.
+    assert volume[0] == pytest.approx(2500.0 * 20.0)
+    assert np.allclose(np.diff(volume), -volume[0] / 10)
+
+
+def _write_on_dem_grid(path, data):
+    with hb.rasterio.open(CATCHMENT_DEM) as src:
+        profile = src.profile
+    profile.update(dtype="float32", count=1, nodata=None)
+    with hb.rasterio.open(path, "w", **profile) as dst:
+        dst.write(data.astype("float32"), 1)
+
+
+def _thickness_change_rasters(tmp_path, new_band_floor=3000.0, nodata_cells=False):
+    with hb.rasterio.open(CATCHMENT_DEM) as src:
+        dem = src.read(1).astype(float)
+    glacier = dem > 3000
+    old = np.where(glacier, 50.0, 0.0)
+    new = np.where(glacier & (dem >= new_band_floor), 40.0, 0.0)
+    if nodata_cells:
+        rows, cols = np.nonzero(glacier)
+        new[rows[::10], cols[::10]] = -9999.0
+    old_path = tmp_path / "old.tif"
+    new_path = tmp_path / "new.tif"
+    _write_on_dem_grid(old_path, old)
+    _write_on_dem_grid(new_path, new)
+    return old_path, new_path
+
+
+def test_ice_thickness_change_negative_nodata(tmp_path):
+    """A negative nodata value was clipped to 0 (ice-free) before being flagged."""
+    if not hb.HAS_RASTERIO:
+        return
+
+    old_path, new_path = _thickness_change_rasters(tmp_path, nodata_cells=True)
+    catchment = _build_glacier_catchment()
+    change_df = hb.preprocessing.GlacierEvolutionDeltaH().compute_ice_thickness_change(
+        catchment, old_path, new_path, nodata=-9999, smooth_window=None
+    )
+
+    # The nodata cells are ignored: every band thins by exactly 10 m.
+    assert len(change_df) > 0
+    assert np.allclose(change_df["glacier_thickness_new", "m"], 40.0)
+    assert np.allclose(change_df["glacier_thickness_diff", "m"], -10.0)
+
+
+def test_ice_thickness_change_extent(tmp_path):
+    """'new' keeps the bands still glacierized, 'old' also the vanished ones."""
+    if not hb.HAS_RASTERIO:
+        return
+
+    # The glacier vanishes below 3200 m.
+    old_path, new_path = _thickness_change_rasters(tmp_path, new_band_floor=3200.0)
+    catchment = _build_glacier_catchment()
+    ge = hb.preprocessing.GlacierEvolutionDeltaH()
+
+    df_new = ge.compute_ice_thickness_change(catchment, old_path, new_path)
+    df_old = ge.compute_ice_thickness_change(
+        catchment, old_path, new_path, extent="old"
+    )
+
+    assert df_new["elevation", "m"].min() > 3200
+    assert df_old["elevation", "m"].min() < 3010
+    assert len(df_old) > len(df_new)
+    # The normalized elevation spans [0, 1] over the chosen extent.
+    for df in (df_new, df_old):
+        assert df["normalized_elevation", "-"].min() == pytest.approx(0)
+        assert df["normalized_elevation", "-"].max() == pytest.approx(1)
+
+    with pytest.raises(hb.ConfigurationError):
+        ge.compute_ice_thickness_change(catchment, old_path, new_path, extent="x")

@@ -246,7 +246,8 @@ PYBIND11_MODULE(_hydrobricks, m) {
         .def("add_snow_ice_transformation", &SettingsModel::AddSnowIceTransformation,
              "Add the snow-ice transformation process.", "transformation_process"_a = "transform:snow_ice_swat")
         .def("add_snow_redistribution", &SettingsModel::AddSnowRedistribution, "Add the snow redistribution process.",
-             "redistribution_process"_a = "transport:snow_slide", "skip_glaciers"_a = false)
+             "redistribution_process"_a = "transport:snow_slide", "skip_glaciers"_a = false,
+             "move_liquid_water"_a = false)
         .def("set_process_gate_brick", &SettingsModel::SetProcessGateBrick,
              "Set the gate brick of the selected process (read-only state access; no flux).", "name"_a)
         .def("set_process_outputs_as_instantaneous", &SettingsModel::SetProcessOutputsAsInstantaneous,
@@ -501,7 +502,11 @@ PYBIND11_MODULE(_hydrobricks, m) {
         .def("reset", &ActionGlacierSnowToIceTransformation::Reset, "Reset the action.")
         .def("apply", &ActionGlacierSnowToIceTransformation::Apply, "date"_a, "Apply the action.")
         .def("get_land_cover_name", &ActionGlacierSnowToIceTransformation::GetLandCoverName,
-             "Get the land cover name (glacier name).");
+             "Get the land cover name (glacier name).")
+        .def("get_month", &ActionGlacierSnowToIceTransformation::GetMonth,
+             "Get the month the action is applied (1-12).")
+        .def("get_day", &ActionGlacierSnowToIceTransformation::GetDay,
+             "Get the day of the month the action is applied (1-31).");
 
     // LogNull: temporarily suppresses all log output below Error (RAII-style).
     struct LogNull {

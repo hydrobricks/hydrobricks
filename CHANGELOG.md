@@ -5,43 +5,42 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
-## Unreleased
+## 0.9.7 - 2026-12-11
 
 ### Added
 
-- `calibration.transform` (project files, studies, `SpotpySetup`, `calibrate()`) takes a list of discharge transforms: the objective is then the mean of the metric over them, e.g. `[none, "power(0.2)"]` for the high and the low flows together (Garcia et al., 2017). A transform listed twice weighs twice.
-- `outflow:power_law`: a non-linear reservoir outflow `k * S * (S / S_max)^(n - 1)` (`response_factor`, `outflow_exponent` in [1, 6]); `n = 1` is the linear outflow.
-- Socont option `slow_outflow`: `outflow:linear` (default) or `outflow:power_law` (exponent `slow_exp`) for the slow reservoir.
-- Socont option `interflow`: a faster outflow of the slow reservoir above a storage threshold, `k_inter * (S - inter_thr)`, to the outlet. Default off.
-- Socont options `snow_water_retention_process` (e.g. `outflow:snow_holding`, `cwh`), `snow_refreezing_process` (e.g. `refreeze:degree_day`, `cfr`) and `rain_to_snowpack`: liquid water held and refrozen in the snowpack. Default off.
-- Socont option `routing`: `routing:hbv` routes every flow of each hydro unit to the outlet through the HBV triangular unit hydrograph (`maxbas`). Default off.
-- Project and study files: `actions.snow_to_ice` attaches the yearly snow-to-ice transformation (`ActionGlacierSnowToIceTransformation`), which moves the snow left on the glacier into the ice at the end of the accumulation season: `land_cover` (a glacier cover or a list of them, default `glacier`), `update_month` (default `September`) and `update_day` (default 30); `snow_to_ice: true` takes the defaults. It needs a finite ice storage. The continuous transformations remain selected with the `snow_ice_transformation` model option.
-- GR4J and GR6J take `glacier` land covers, following the GSM (Schaefli et al., 2005) as Socont does: the glacier rain + snowmelt and ice melt drain through two linear reservoirs (`k_snow`, `k_ice`) to the outlet, bypassing the GR stores, which keep their equations for the ice-free area. A glacier needs a snow melt process; with CemaNeige the ice melts by degree-day. New options `glacier_infinite_storage`, `glacier_module` and `snow_ice_transformation`; with `lumped_runoff` the glacier covers stay on the hydro units. The glacier actions (`glacier_evolution`, `snow_to_ice`) thus work with every model.
-- HBV (HBV-96) and PREVAH-UniBE take the `snow_ice_transformation` option (`transform:snow_ice_constant` or `transform:snow_ice_swat`) on their glacier covers, as Socont does. The glacier actions (`glacier_evolution`, `snow_to_ice`) already worked with every model having a glacier cover.
-- `compute_ice_thickness_change(extent=...)`: the glacier extent the observed delta-h curve spans. `'new'` (default, as before) keeps the bands still glacierized in the new raster, for a simulation starting from the new state; `'old'` also keeps the bands where the glacier vanished, for a simulation starting from the old state.
-- `transport:snow_wflow`: the gravitational snow transport of wflow_sbm (Wflow.jl `lateral_snow_transport!`), a snow redistribution option. Each step, a hydro unit sends the fraction `min(max_fraction, tan(slope) / tan(reference_slope)) * min(1, SWE / reference_swe)` of its snow downslope, with wflow's constants as defaults (0.5, 80°, i.e. tan 80° = 5.67, and 10 m). Unlike wflow, the snow is shared among the connected downslope hydro units.
-- Model option `snow_redistribution_liquid_water`: the liquid water held in the snowpack (with a snow water retention process) moves with the redistributed snow, the same fraction to each target. Unset, it follows the method: on for `transport:snow_wflow`, as wflow does, and off for SnowSlide and the Frey & Holzmann methods, whose results are unchanged. Lateral fluxes between hydro units now also carry water (into the receiving snowpacks).
-- GR4J and GR6J take the snow options `snow_water_retention_process`, `snow_refreezing_process` and `rain_to_snowpack`, and custom structures `snow_rain_process`: every model now accepts the same snow options, with its own defaults.
+- `calibration.transform` accepts a list of discharge transforms; the objective is the mean over them, e.g. `[none, "power(0.2)"]` for high and low flows together (Garcia et al., 2017).
+- `outflow:power_law`: non-linear reservoir outflow `k * S * (S / S_max)^(n - 1)`, with `n` in [1, 6].
+- Socont options (all off by default): `slow_outflow` (`outflow:power_law` for the slow reservoir), `interflow` (threshold outflow of the slow reservoir) and `routing` (`routing:hbv`).
+- Snow water retention and refreezing options (`snow_water_retention_process`, `snow_refreezing_process`, `rain_to_snowpack`) in Socont, GR4J and GR6J: every model now accepts the same snow options. Off by default.
+- Glacier covers in GR4J and GR6J, following the GSM as in Socont (glacier runoff bypasses the GR stores). The `snow_ice_transformation` option is also available in HBV-96 and PREVAH-UniBE, so the glacier actions now work with every model.
+- `actions.snow_to_ice` in project and study files: the yearly snow-to-ice transformation at the end of the accumulation season (`snow_to_ice: true` for the defaults).
+- `compute_ice_thickness_change(extent='new'|'old')`: the glacier extent spanned by the delta-h curve, for a simulation starting from the new (default) or the old state.
+- `transport:snow_wflow`: the gravitational snow transport of wflow_sbm, shared among the connected downslope hydro units.
+- Parameter ensembles for parameter uncertainty: `ParameterEnsemble` (from a calibration, by best `keep` sets or behavioural `threshold`, or from a CSV), `run_ensemble()` and `EnsembleRun` (quantile bands, score spread, coverage of the observations, plots), with parallel `workers`. Project files get an `ensemble` section and `hydrobricks run --ensemble [--parameter-sets FILE] [--workers N] [--plot]`; studies get `Study.assess_ensemble()` and `hydrobricks study assess --ensemble`.
+- Option `snow_redistribution_liquid_water`: the liquid water of the snowpack moves with the redistributed snow (on by default for `transport:snow_wflow` only). Lateral fluxes between hydro units now also carry water into the receiving snowpacks.
 
 ### Changed
 
-- GR4J and GR6J use CemaNeige by default (`snow_melt_process="melt:cemaneige"`), as airGR's GR4J/GR6J-CemaNeige; it was no snow. The forcing then needs `temperature` (and `temperature_min` and `temperature_max` for the hydro units below 1500 m), and the parameters `Kf` and `Cn` need values. Set `snow_melt_process=None` (`null` in project files) for the original model without snow.
-- `snow_melt_process=None` builds no snow in every model, as it did in GR4J and GR6J; Socont, HBV and PREVAH-UniBE silently used `melt:degree_day` instead. A glacier cover without snow raises a `ConfigurationError` in every model.
-- `refreeze:degree_day` in HBV accepts `melt:degree_day_seasonal` as well as `melt:degree_day` (the core accepts any degree-day melt, as PREVAH-UniBE already did).
-- An unknown `glacier_module` raises an error even without a glacier cover; GR4J and GR6J ignored it. The glacier module is now loaded only when the model has a glacier cover.
+- GR4J and GR6J use CemaNeige by default, as in airGR. This requires `temperature` forcing (and `temperature_min`/`temperature_max` below 1500 m) and the `Kf` and `Cn` parameters; `snow_melt_process=None` restores the snow-free model.
+- `snow_melt_process=None` now builds no snow in every model (Socont, HBV and PREVAH-UniBE silently used `melt:degree_day`). A glacier cover without snow raises a `ConfigurationError`.
+- HBV's `refreeze:degree_day` also accepts `melt:degree_day_seasonal`.
+- An unknown `glacier_module` always raises an error; the module is only loaded when the model has a glacier cover.
 
 ### Fixed
 
-- `routing:hbv` and `routing:delay` were wrong on catchments with several hydro units: their schedule booked the area-weighted outlet flux as the water delivered, so the routed flow was not a convolution of the inflow (peaks shifted and overshooting, up to 1.7 mm/d on a test catchment). Results of models routed with `maxbas > 1` on several units change. `routing:hbv` also reads its inflow as rates, making it exact with `euler_explicit` too (Heun and RK4 remain inexact for both routings).
-- `melt:degree_day_aspect` rejected hydro units of the `FLAT` aspect class ("Invalid aspect: FLAT"), which the discretization creates whenever a catchment has flat cells, and the intercardinal classes of `aspect_classes=8`. `FLAT` units now melt with the east-west factor, `NE`/`NW` with the mean of the north and east-west factors, and `SE`/`SW` with the mean of the south and east-west factors. Aspect class names are matched case-insensitively.
-- Glacier delta-h preprocessing (`compute_initial_ice_thickness`, `compute_ice_thickness_change`) dropped the glacier cells above (or below) the elevation of the remaining hydro units when `min_unit_area` had merged the top (or bottom) elevation band into its neighbour. The lookup table then missed part of the glacier area, and the model failed to initialize the delta-h action ("The glacier area fraction in hydro unit ... does not match the lookup table initial area"). The 10 m bands now always cover the whole DEM.
-- `Model.add_action()` raises a `ModelError` when the model rejects the action (its initialization fails) instead of returning `False`, which every caller ignored: a glacier evolution whose lookup table did not match the glacier cover left the glacier static for a whole run or calibration, with only a logged error.
-- Glacier delta-h from a glacier outline (`compute_initial_ice_thickness(glacier_outline=...)`): the ice thickness of every band was set to its glacier area in m² (the Bahr estimate went to two stray columns), and the estimate itself lacked the scaling constant. The thickness is now the Bahr et al. (1997) mean thickness, `V = 0.034 A^1.375` (km³, km²), about 100 m for the 18 km² of the Rhone glacier. The outline path also failed with the default `pixel_based_approach=True` (`'NoneType' object has no attribute 'shape'`); its pixels now take the estimated thickness.
-- `compute_ice_thickness_change(nodata=...)` had no effect for a negative nodata value (e.g. -9999): the cells were clipped to 0 (ice-free) before being flagged as nodata.
-- Delta-h of a glacier within a single elevation band: the normalized elevation divided by zero (NaN), and the small-glacier curve, 0 at the top, made the scaling factor infinite. The single band now takes the whole change.
-- The glacier evolution actions compare the initial glacier area of the lookup table with the glacier cover with a tolerance relative to the unit area (1e-6) instead of 1e-8 m², so that a rounded fraction is accepted.
-- Project files offered the abstract `HBV` base as model `hbv`, which failed with "Can't instantiate abstract class HBV"; abstract classes are no longer model names (use `hbv96`).
-- `ActionGlacierSnowToIceTransformation.get_month()` and `get_day()` always failed (`AttributeError`): the C++ action did not expose its date. Both are now bound.
+- `routing:hbv` and `routing:delay` were wrong with several hydro units (peaks shifted and overshooting). Results with `maxbas > 1` on several units change.
+- `melt:degree_day_aspect` rejected the `FLAT` and intercardinal (`aspect_classes=8`) aspect classes. Aspect class names are now matched case-insensitively.
+- Glacier delta-h preprocessing dropped glacier cells when `min_unit_area` merged the top or bottom elevation band, so the delta-h action failed to initialize.
+- The simulated glacier mass balance counted the snow turned into ice (by the `snow_ice_transformation` process or the `ActionGlacierSnowToIceTransformation` action) as a loss. The transferred amount is now added back.
+- A calibrated forcing prior correction (a `param:` correction factor) compounded with the correction of the previous iterations instead of replacing it, and the variables derived from the corrected one (spatialization, PET) were not recomputed.
+- `Model.add_action()` raises a `ModelError` when the action is rejected, instead of returning an ignored `False` (which left the glacier static).
+- `compute_initial_ice_thickness(glacier_outline=...)` set the thickness to the band area in m²; it now uses the Bahr et al. (1997) volume–area scaling. It also failed with `pixel_based_approach=True`.
+- `compute_ice_thickness_change(nodata=...)` ignored negative nodata values.
+- Delta-h of a glacier within a single elevation band gave NaN.
+- The glacier evolution actions rejected slightly rounded initial glacier fractions (tolerance now relative to the unit area).
+- Project files offered the abstract model `hbv`, which failed to instantiate (use `hbv96`).
+- `ActionGlacierSnowToIceTransformation.get_month()` and `get_day()` always failed.
 
 
 ## 0.9.6 - 2026-11-12

@@ -68,6 +68,38 @@ sampled set and its objective value to ``<output>/calibration.<format>``
 ``save_simulations`` stores the whole simulated series of every iteration —
 one column per time step, per repetition — so it is off unless asked for.
 
+Several parameter sets usually fit the observations almost as well as the best
+one. The optional ``ensemble`` section keeps them, and runs them all, so the
+simulation comes with a parameter uncertainty band (see
+:mod:`hydrobricks.ensemble`)::
+
+    calibration:
+      algorithm: mc            # a sampler that explores, not one that converges
+      repetitions: 5000
+      objective: kge_2012
+      parameters: [a_snow, A, k_quick]
+
+    ensemble:
+      threshold: 0.7           # keep every set scoring at least 0.7 (GLUE)
+      keep: 50                 # at most this many, the best ones
+      dedup_tol: 0.01          # drop sets repeating another within 1 % of the range
+      file: parameter_sets.csv # written after the calibration, read back to run
+      metrics: [kge_2012, nse] # scored per set, per period
+      quantiles: [0.05, 0.5, 0.95]
+
+:meth:`Project.calibrate` then writes the retained sets to ``file`` (a plain
+CSV, one row per set) and :meth:`Project.run_ensemble` runs the model once per
+set, writing the series, the band and the per-set scores under
+``<output>/ensemble/``. A section with a ``file`` but no selection key runs the
+sets of an existing file, wherever they come from::
+
+    ensemble:
+      file: parameter_sets.csv
+
+The best 50 sets of a converging optimizer (``dds``, ``sceua``) are variations
+of one solution and their band is meaningless; sample with ``mc``, ``lhs`` or
+``dream`` and select on a threshold.
+
 ``calibration.options`` carries the algorithm's own settings, forwarded to its
 SPOTPY ``sample()`` — DDS's ``trials``, SCE-UA's ``ngs`` (number of complexes),
 ``kstop``, ``pcento`` and ``peps``, and so on::
@@ -261,6 +293,7 @@ _TOP_LEVEL_KEYS = {
     "data_parameters",
     "actions",
     "calibration",
+    "ensemble",
     "prevah",
     "output",
     "cache",
@@ -329,6 +362,14 @@ class Project:
         The validated ``calibration`` section (algorithm, repetitions,
         objective, transform, parameters), or ``None`` when the project file
         has none. Used as the defaults of :meth:`calibrate`.
+    ensemble
+        The validated ``ensemble`` section (how many parameter sets to keep and
+        how to run them), or ``None`` when the project file has none. Used as
+        the defaults of :meth:`run_ensemble`.
+    parameter_sets
+        The :class:`~hydrobricks.ensemble.ParameterEnsemble` the last
+        :meth:`calibrate` retained, or ``None``. :meth:`run_ensemble` falls back
+        to the declared file when this is empty.
     base_dir
         The directory the configuration paths were resolved against.
     """
@@ -344,6 +385,8 @@ class Project:
     hydro_units: HydroUnits | None = None
     catchment: Any | None = None
     calibration: dict | None = field(default=None, repr=False)
+    ensemble: dict | None = field(default=None, repr=False)
+    parameter_sets: Any | None = field(default=None, repr=False)
     base_dir: Path | None = None
     actions: list = field(default_factory=list, repr=False)
     gauges: list = field(default_factory=list, repr=False)
@@ -492,7 +535,10 @@ class Project:
             ``parameters``, ``index``) extended with ``sampler``,
             ``algorithm``, ``repetitions`` and ``model_runs`` (the parameter
             sets actually simulated, rejected ones excluded; ``None`` for a
-            parallel calibration, whose workers count separately).
+            parallel calibration, whose workers count separately). With an
+            ``ensemble`` section that selects sets, the retained
+            :class:`~hydrobricks.ensemble.ParameterEnsemble` is added as
+            ``ensemble`` (and written to its file).
         """
         import hydrobricks.trainer as trainer
 
@@ -607,7 +653,7 @@ class Project:
         )
         best = trainer.get_best(sampler)
         self.parameters.set_values(best["parameters"])
-        return {
+        record = {
             **best,
             "sampler": sampler,
             "algorithm": algorithm,
@@ -615,6 +661,171 @@ class Project:
             # Counted in this process only: parallel workers count in their own copy.
             "model_runs": spot_setup.model_runs if parallel == "seq" else None,
         }
+        retained = self._retain_ensemble(sampler)
+        if retained is not None:
+            record["ensemble"] = retained
+        return record
+
+    def _retain_ensemble(self, sampler: Any) -> Any | None:
+        """Select the ensemble the file declares out of a finished calibration.
+
+        The sets are read from the sampler (so they are available whatever the
+        ``calibration.database`` format, in-memory included), selected as the
+        ``ensemble`` section asks, stored on :attr:`parameter_sets` and written
+        to the declared file.
+        """
+        spec = self.ensemble
+        if spec is None or not spec.get("selects"):
+            return None
+
+        from hydrobricks.ensemble import ParameterEnsemble
+
+        ensemble = ParameterEnsemble.from_sampler(
+            sampler,
+            keep=spec["keep"],
+            threshold=spec["threshold"],
+            quantile=spec["quantile"],
+            pareto=spec["pareto"],
+            dedup_tol=spec["dedup_tol"],
+            objective=spec["objective"],
+        )
+        self.parameter_sets = ensemble
+        ensemble.to_csv(self._ensemble_file(write=True))
+        return ensemble
+
+    def _ensemble_file(self, write: bool = False) -> Path:
+        """Where the parameter sets are written to, or read from.
+
+        An absolute path is taken as given. A relative one lives in the output
+        directory (so the jobs of a study never collide); when reading, a file
+        of that name next to the project file is used when the output directory
+        has none - which is how a hand-made set of parameter sets is declared.
+        """
+        name = (self.ensemble or {}).get("file") or "parameter_sets.csv"
+        path = Path(name)
+        if path.is_absolute():
+            return path
+        in_output = (self.output_dir or Path()) / path
+        if write or in_output.is_file():
+            return in_output
+        beside_project = (self.base_dir or Path()) / path
+        return beside_project if beside_project.is_file() else in_output
+
+    @property
+    def parameter_sets_file(self) -> Path:
+        """The file :meth:`run_ensemble` reads the parameter sets from.
+
+        Where :meth:`calibrate` writes them too, unless a file of that name
+        sits next to the project file (see the ``ensemble`` section).
+        """
+        return self._ensemble_file()
+
+    def run_ensemble(
+        self,
+        sets: Any = None,
+        metrics: list[str] | None = None,
+        transforms: Any = None,
+        quantiles: list[float] | None = None,
+        save: bool | None = None,
+        keep_discharge: bool | None = None,
+        on_done: Any = None,
+    ) -> Any:
+        """Run the model once per parameter set and return the ensemble run.
+
+        The model keeps the setup it already has (the full simulation span with
+        the project spin-up), so every declared period is scored for every set.
+        The project parameter values are left as they were.
+
+        Parameters
+        ----------
+        sets
+            The parameter sets to run: a
+            :class:`~hydrobricks.ensemble.ParameterEnsemble`, a path to a CSV
+            file, a DataFrame or a list of ``{name: value}`` mappings. Default:
+            the sets the last :meth:`calibrate` retained, or the file the
+            ``ensemble`` section declares.
+        metrics
+            Metric names scored per set and period. Default: the file's
+            ``ensemble.metrics``, else the calibration objective, else
+            ``'kge_2012'``.
+        transforms
+            Discharge transformation(s) applied before the metrics. Default:
+            the file's ``ensemble.transforms``, else the calibration transform.
+        quantiles
+            The quantiles of the band written with ``save``. Default: the
+            file's ``ensemble.quantiles`` (5th, 50th and 95th percentiles).
+        save
+            Whether to write the sets, the series, the band and the scores to
+            ``<output>/ensemble/``. Default: the file's ``ensemble.save``
+            (true).
+        keep_discharge
+            Whether to keep every simulated series in memory (needed for the
+            band). Default: the file's ``ensemble.keep_discharge`` (true).
+        on_done
+            Called with ``(position, set_id, reason or None)`` as each set
+            finishes, for progress reporting.
+
+        Returns
+        -------
+        hydrobricks.ensemble.EnsembleRun
+            The series per set, the scores per set and the sets skipped.
+        """
+        from hydrobricks.ensemble import run_ensemble as _run_ensemble
+
+        spec = self.ensemble or {}
+        if sets is None:
+            sets = self.parameter_sets
+        if sets is None:
+            path = self._ensemble_file()
+            if not path.is_file():
+                raise ConfigurationError(
+                    f"No parameter sets to run: '{path}' does not exist. "
+                    "Calibrate first (with an 'ensemble' section that selects "
+                    "sets), pass sets= or declare the file holding them.",
+                    item_name="ensemble.file",
+                    item_value=str(path),
+                    reason="No parameter sets",
+                )
+            sets = path
+
+        if metrics is None:
+            metrics = spec.get("metrics")
+        if metrics is None:
+            objective = (self.calibration or {}).get("objective")
+            metrics = [objective] if objective else ["kge_2012"]
+        if transforms is None:
+            transforms = spec.get("transforms")
+        if transforms is None:
+            transforms = (self.calibration or {}).get("transform")
+        if not isinstance(transforms, list):
+            transforms = [transforms]
+        if save is None:
+            save = spec.get("save", True)
+        if keep_discharge is None:
+            keep_discharge = spec.get("keep_discharge", True)
+        if quantiles is None:
+            quantiles = spec.get("quantiles") or [0.05, 0.5, 0.95]
+
+        run = _run_ensemble(
+            self.model,
+            self.parameters,
+            sets,
+            forcing=self.forcing,
+            observations=self.observations,
+            periods=self.periods if self.observations is not None else None,
+            metrics=metrics,
+            transform=transforms,
+            keep_discharge=keep_discharge,
+            on_done=on_done,
+        )
+        if save:
+            directory = (self.output_dir or Path()) / "ensemble"
+            run.to_csv(directory)
+            if run.discharge is not None:
+                run.quantiles(quantiles).to_csv(
+                    directory / "quantiles.csv", index_label="date"
+                )
+        return run
 
 
 def load_project(
@@ -2046,6 +2257,161 @@ def _validate_calibration(config: dict, errors: list[str]) -> dict | None:
     return out
 
 
+_ENSEMBLE_SELECTION_KEYS = ("keep", "threshold", "quantile", "pareto")
+
+
+def _validate_ensemble(config: dict, errors: list[str]) -> dict | None:
+    """Validate the ensemble section (keeping and running several sets).
+
+    Two roles in one section: which sets a calibration retains (the selection
+    keys, see :meth:`ParameterEnsemble.select`), and how they are then run and
+    scored. A section with ``file`` alone runs the sets of an existing file.
+    """
+    section = config.get("ensemble")
+    if section is None:
+        return None
+    if not isinstance(section, dict):
+        errors.append(
+            "ensemble: expected a mapping (keep, threshold, file, metrics, ...)."
+        )
+        return None
+    valid = {
+        "keep",
+        "threshold",
+        "quantile",
+        "pareto",
+        "dedup_tol",
+        "objective",
+        "file",
+        "metrics",
+        "transforms",
+        "quantiles",
+        "save",
+        "keep_discharge",
+    }
+    _check_keys(section, valid, "ensemble", errors)
+
+    out: dict[str, Any] = {
+        "keep": None,
+        "threshold": None,
+        "quantile": None,
+        "pareto": False,
+        "dedup_tol": 0.0,
+        "objective": None,
+        "file": "parameter_sets.csv",
+        "metrics": None,
+        "transforms": None,
+        "quantiles": [0.05, 0.5, 0.95],
+        "save": True,
+        "keep_discharge": True,
+    }
+
+    keep = section.get("keep")
+    if keep is not None:
+        if isinstance(keep, bool) or not isinstance(keep, int) or keep < 1:
+            errors.append(
+                f"ensemble.keep: expected the number of sets to keep (a positive "
+                f"integer), got {keep!r}."
+            )
+        else:
+            out["keep"] = int(keep)
+
+    for key in ("threshold", "quantile", "dedup_tol"):
+        value = section.get(key)
+        if value is None:
+            continue
+        number = _get_number(section, key, "ensemble", errors)
+        if number is None:
+            continue
+        if key == "quantile" and not 0.0 <= number < 1.0:
+            errors.append(
+                f"ensemble.quantile: expected a quantile in [0, 1), got {number}."
+            )
+            continue
+        if key == "dedup_tol" and number < 0:
+            errors.append(
+                f"ensemble.dedup_tol: expected a fraction of the parameter range "
+                f"(0 or more), got {number}."
+            )
+            continue
+        out[key] = float(number)
+
+    pareto = _get_bool(section, "pareto", "ensemble", errors)
+    if pareto is not None:
+        out["pareto"] = pareto
+
+    for key in ("save", "keep_discharge"):
+        value = _get_bool(section, key, "ensemble", errors)
+        if value is not None:
+            out[key] = value
+
+    objective = _get_str(section, "objective", "ensemble", errors)
+    if objective is not None:
+        out["objective"] = objective
+
+    file = _get_str(section, "file", "ensemble", errors)
+    if file is not None:
+        out["file"] = file
+
+    metrics = section.get("metrics")
+    if metrics is not None:
+        if isinstance(metrics, str):
+            metrics = [metrics]
+        if not isinstance(metrics, list) or not all(
+            isinstance(m, str) for m in metrics
+        ):
+            errors.append("ensemble.metrics: expected a list of metric names.")
+        else:
+            out["metrics"] = list(metrics)
+
+    transforms = section.get("transforms")
+    if transforms is not None:
+        if not isinstance(transforms, list):
+            transforms = [transforms]
+        from hydrobricks.evaluation.transforms import DischargeTransform
+
+        for spec in transforms:
+            try:
+                DischargeTransform.from_spec(None if spec in (None, "none") else spec)
+            except (HydroBricksError, ValueError, TypeError) as err:
+                message = err.args[0] if getattr(err, "args", None) else str(err)
+                errors.append(f"ensemble.transforms: {message}")
+        out["transforms"] = list(transforms)
+
+    quantiles = section.get("quantiles")
+    if quantiles is not None:
+        if not isinstance(quantiles, list) or not quantiles:
+            errors.append(
+                "ensemble.quantiles: expected a non-empty list of quantiles "
+                "(e.g. [0.05, 0.5, 0.95])."
+            )
+        else:
+            values = []
+            for value in quantiles:
+                if (
+                    isinstance(value, bool)
+                    or not isinstance(value, numbers.Real)
+                    or not 0.0 <= float(value) <= 1.0
+                ):
+                    errors.append(
+                        f"ensemble.quantiles: expected numbers in [0, 1], got "
+                        f"{value!r}."
+                    )
+                else:
+                    values.append(float(value))
+            if values:
+                out["quantiles"] = values
+
+    selects = any(section.get(key) is not None for key in _ENSEMBLE_SELECTION_KEYS)
+    if not selects and "file" not in section:
+        errors.append(
+            "ensemble: nothing to do; declare how the sets are selected from the "
+            "calibration ('keep' and/or 'threshold') or the 'file' holding them."
+        )
+    out["selects"] = selects
+    return out
+
+
 def _check_lateral_processes(cfg: dict, errors: list[str]) -> None:
     """A lateral process needs to know how the hydro units are connected.
 
@@ -2513,6 +2879,7 @@ def _validate_config(config: dict, base: Path, errors: list[str]) -> dict:
         "data_parameters": _validate_data_parameters(config, errors),
         "actions": _validate_actions(config, base, errors),
         "calibration": _validate_calibration(config, errors),
+        "ensemble": _validate_ensemble(config, errors),
     }
     cfg["prevah"] = _validate_prevah(config, cfg, errors)
     cfg["parameters"], cfg["parameter_ranges"] = _validate_parameters(config, errors)
@@ -2528,6 +2895,19 @@ def _validate_config(config: dict, base: Path, errors: list[str]) -> dict:
         if cfg["periods"] is not None and cfg["periods"].calibration is None:
             errors.append(
                 "calibration: declare a calibration period in the 'periods' " "section."
+            )
+
+    if cfg["ensemble"] is not None:
+        if cfg["ensemble"]["selects"] and cfg["calibration"] is None:
+            errors.append(
+                "ensemble: the sets are selected out of a calibration; add a "
+                "'calibration' section, or declare only the 'file' holding the "
+                "sets to run."
+            )
+        if cfg["observations"] is None and cfg["ensemble"]["metrics"]:
+            errors.append(
+                "ensemble.metrics: an 'observations' section is required to "
+                "score the sets."
             )
 
     output = config.get("output")
@@ -3092,6 +3472,7 @@ def _build_project(
         hydro_units=hydro_units,
         catchment=catchment,
         calibration=calibration,
+        ensemble=cfg["ensemble"],
         base_dir=cfg["base_dir"],
         actions=actions,
         gauges=gauges,

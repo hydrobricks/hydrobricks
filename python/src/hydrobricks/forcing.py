@@ -179,6 +179,12 @@ class Forcing:
         self.cache_dir: Path | None = Path(cache_dir) if cache_dir is not None else None
         self._operations: list[dict[str, Any]] = []
         self._is_initialized: bool = False
+        # The station series as loaded, for every variable a prior correction
+        # touches: a correction is computed from the uncorrected data, so
+        # applying the operations again (every calibration iteration, every
+        # parameter set of an ensemble) replaces the correction instead of
+        # compounding with the one already applied.
+        self._uncorrected: dict[int, np.ndarray] = {}
 
     def is_initialized(self) -> bool:
         """
@@ -371,6 +377,7 @@ class Forcing:
             start_date=start_date,
             end_date=end_date,
         )
+        self._uncorrected = {}
 
     def load_spatialized_data_from_csv(
         self,
@@ -889,17 +896,23 @@ class Forcing:
             f"parameters={'provided' if parameters else 'None'}"
         )
 
-        # The operations will be applied in the order defined in the list
-        operation_types = [
-            "prior_correction",
+        # The corrections come first: they change the station series every
+        # later operation of that variable derives from. Which variables they
+        # changed is carried along, because with apply_to_all=False the
+        # spatialization of a corrected variable must be replayed too - its own
+        # options hold no parameter, but the data it reads just changed.
+        logger.debug("  Applying prior_correction operations")
+        changed = self._apply_prior_corrections(parameters, apply_to_all)
+
+        for operation_type in (
             "spatialize_from_station",
             "spatialize_from_grid",
             "compute_pet",
-        ]
-
-        for operation_type in operation_types:
+        ):
             logger.debug(f"  Applying {operation_type} operations")
-            self._apply_operations_of_type(operation_type, parameters, apply_to_all)
+            self._apply_operations_of_type(
+                operation_type, parameters, apply_to_all, changed
+            )
 
         logger.debug("All forcing operations completed successfully")
         self._is_initialized = True
@@ -1063,6 +1076,7 @@ class Forcing:
         operation_type: str,
         parameters: ParameterSet | None = None,
         apply_to_all: bool = True,
+        changed: set | None = None,
     ) -> None:
         """
         Apply operations of a specific type in sequence.
@@ -1084,6 +1098,10 @@ class Forcing:
             operations use 'param:' prefix.
         apply_to_all
             If False, only apply operations for variables in allow_changing list.
+        changed
+            The variables a prior correction just changed: their operations are
+            applied whether or not their own options hold a parameter, since the
+            data they read is no longer the one they were last applied to.
 
         Raises
         ------
@@ -1092,11 +1110,11 @@ class Forcing:
         """
         # Dictionary mapping operation types to their handler methods
         operation_handlers = {
-            "prior_correction": self._apply_prior_correction,
             "spatialize_from_station": self._apply_spatialization_from_station_data,
             "spatialize_from_grid": self._apply_spatialization_from_gridded_data,
             "compute_pet": self._apply_pet_computation,
         }
+        changed = changed or set()
 
         for operation_ref in self._operations:
             operation = operation_ref.copy()
@@ -1107,8 +1125,13 @@ class Forcing:
             # Remove the type key
             operation.pop("type")
 
+            # An operation reading data that a correction just changed, even
+            # though none of its own options is a calibrated parameter.
+            apply_operation = self._reads_changed_data(
+                operation_type, operation, changed
+            )
+
             # Extract the operation options
-            apply_operation = False
             for key in operation:
                 value = operation[key]
                 if isinstance(value, str) and value.startswith("param:"):
@@ -1137,6 +1160,98 @@ class Forcing:
                     )
                 logger.debug(f"Applying {operation_type} operation")
                 operation_handlers[operation_type](**operation)
+
+    def _reads_changed_data(
+        self, operation_type: str, operation: dict, changed: set
+    ) -> bool:
+        """Whether an operation reads a variable a prior correction changed."""
+        if not changed:
+            return False
+        if operation_type == "compute_pet":
+            used = operation.get("use") or []
+            if isinstance(used, str):
+                used = [used]
+            return any(self.get_variable_enum(name) in changed for name in used)
+        variable = operation.get("variable")
+        return variable is not None and self.get_variable_enum(variable) in changed
+
+    def _apply_prior_corrections(
+        self,
+        parameters: ParameterSet | None = None,
+        apply_to_all: bool = True,
+    ) -> set:
+        """
+        Apply the prior corrections of every variable, as a chain.
+
+        A correction multiplies (or shifts) the station series, so applying it a
+        second time on top of the first would compound the two - which is what
+        happens whenever the operations are replayed with a new value of a
+        ``param:`` correction factor (every calibration iteration, every
+        parameter set of an ensemble). The uncorrected series is therefore kept
+        aside the first time, and a variable whose correction must be (re)applied
+        is restored from it before its whole chain of corrections is replayed in
+        declaration order - with the current parameter values.
+
+        Parameters
+        ----------
+        parameters
+            Parameter object for substituting ``param:`` references.
+        apply_to_all
+            If False, only the variables whose correction factor is a parameter
+            being calibrated (``parameters.allow_changing``) are replayed; the
+            others keep the correction they already carry.
+
+        Returns
+        -------
+        set
+            The variables whose station series this call changed, so that the
+            operations deriving from them can be replayed as well.
+        """
+        corrected: set = set()
+        by_variable: dict[Any, list[dict]] = {}
+        for operation_ref in self._operations:
+            if operation_ref["type"] != "prior_correction":
+                continue
+            variable = self.get_variable_enum(operation_ref["variable"])
+            by_variable.setdefault(variable, []).append(operation_ref)
+
+        for variable, operations in by_variable.items():
+            resolved = []
+            parameterized = False
+            for operation_ref in operations:
+                operation = operation_ref.copy()
+                operation.pop("type")
+                for key, value in operation.items():
+                    if not (isinstance(value, str) and value.startswith("param:")):
+                        continue
+                    if parameters is None:
+                        raise ConfigurationError(
+                            "A parameters object must be provided "
+                            "to apply the operations as it is "
+                            f'required by the "{value}" option.',
+                            item_name="forcing",
+                            reason="Missing required parameter",
+                        )
+                    parameter_name = value.replace("param:", "")
+                    operation[key] = parameters.get(parameter_name)
+                    if parameter_name in (parameters.allow_changing or []):
+                        parameterized = True
+                resolved.append(operation)
+
+            if not (apply_to_all or parameterized):
+                continue
+
+            index = self.data1D.data_name.index(variable)
+            if index not in self._uncorrected:
+                self._uncorrected[index] = np.array(self.data1D.data[index], copy=True)
+            else:
+                self.data1D.data[index] = np.array(self._uncorrected[index], copy=True)
+            for operation in resolved:
+                logger.debug("Applying prior_correction operation")
+                self._apply_prior_correction(**operation)
+            corrected.add(variable)
+
+        return corrected
 
     def _apply_prior_correction(
         self, variable: str, method: str = "multiplicative", **kwargs: Any

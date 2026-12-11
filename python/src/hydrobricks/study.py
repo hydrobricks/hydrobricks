@@ -70,6 +70,17 @@ idempotent JSON records under ``<study output>/results/`` — a finished job is
 skipped on re-run — and :meth:`Study.assess` aggregates them into a tidy
 table (``results/scores.csv``).
 
+A job whose configuration carries an ``ensemble`` section (see
+:mod:`hydrobricks.project`) also runs its parameter ensemble: it keeps the
+behavioural sets of its own calibration, runs them all, and records the score
+of every set. :meth:`Study.assess_ensemble` aggregates those into
+``results/ensemble_scores.csv`` and :meth:`Study.band` turns them into a
+score band per matrix cell, which is how two formulations with close best
+scores are told apart::
+
+    base:
+      ensemble: {threshold: 0.7, keep: 50, dedup_tol: 0.01}
+
 Jobs are independent, so they parallelize at the process level through the
 CLI (``hydrobricks study run <file> <job_id>``): one job per process, e.g.
 with GNU parallel, PowerShell ``Start-Job`` or a SLURM job array.
@@ -80,10 +91,11 @@ from __future__ import annotations
 import copy
 import itertools
 import json
+import logging
 import os
 import re
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -92,6 +104,8 @@ import pandas as pd
 import yaml
 
 from hydrobricks._exceptions import ConfigurationError, HydroBricksError
+
+logger = logging.getLogger(__name__)
 
 _TOP_LEVEL_KEYS = {"name", "output", "base", "variants", "matrix", "evaluation"}
 _MATRIX_CONTROL_KEYS = {"include", "exclude"}
@@ -110,6 +124,16 @@ _SHORTHANDS = {
     "objective": "calibration.objective",
     "transform": "calibration.transform",
 }
+
+
+def _quantile_aggregator(q: float) -> Callable[[pd.Series], float]:
+    """A quantile function named 'q05', so pivot_table labels the column."""
+
+    def aggregator(values: pd.Series) -> float:
+        return float(values.quantile(q))
+
+    aggregator.__name__ = f"q{round(100 * q):02d}"
+    return aggregator
 
 
 def _deep_merge(base: dict, patch: dict) -> dict:
@@ -290,6 +314,8 @@ class Study:
             for transform, metric in table.columns
         ]
 
+        ensemble = _run_job_ensemble(project, metrics, list(transforms))
+
         record = {
             "job_id": job.id,
             "values": dict(job.values),
@@ -307,6 +333,8 @@ class Study:
             },
             "scores": scores,
         }
+        if ensemble is not None:
+            record.update(ensemble)
         result_file.parent.mkdir(parents=True, exist_ok=True)
         result_file.write_text(
             json.dumps(record, indent=2, sort_keys=False), encoding="utf-8"
@@ -493,6 +521,107 @@ class Study:
         table.to_csv(self.results_dir / "scores.csv", index=False)
         return table
 
+    def assess_ensemble(self) -> pd.DataFrame:
+        """Aggregate the parameter ensembles of the finished jobs.
+
+        The counterpart of :meth:`assess` for the jobs that ran an ensemble
+        (an ``ensemble`` section in their configuration): one row per job,
+        parameter set, period, transform and metric, so the spread of a job's
+        scores can be read next to its best set's. Written to
+        ``results/ensemble_scores.csv``.
+
+        Returns
+        -------
+        pandas.DataFrame
+            One column per matrix dimension plus ``job_id``, ``set_id``,
+            ``period``, ``eval_transform``, ``eval_metric`` and ``score``.
+
+        Raises
+        ------
+        ConfigurationError
+            If no finished job ran an ensemble.
+        """
+        rows = []
+        for file in sorted(self.results_dir.glob("*.json")):
+            record = json.loads(file.read_text(encoding="utf-8"))
+            for score in record.get("ensemble_scores") or []:
+                rows.append(
+                    {
+                        **record["values"],
+                        "job_id": record["job_id"],
+                        "set_id": score["set_id"],
+                        "period": score["period"],
+                        "eval_transform": score["transform"],
+                        "eval_metric": score["metric"],
+                        "score": score["score"],
+                    }
+                )
+        if not rows:
+            raise ConfigurationError(
+                f"No job of '{self.results_dir}' ran a parameter ensemble. Add "
+                "an 'ensemble' section to the study's base configuration and "
+                "run the jobs again (--force).",
+                item_name="ensemble",
+                reason="No ensemble results",
+            )
+        table = pd.DataFrame(rows)
+        table.to_csv(self.results_dir / "ensemble_scores.csv", index=False)
+        return table
+
+    def band(
+        self,
+        period: str = "validation",
+        metric: str | None = None,
+        quantiles: Sequence[float] = (0.05, 0.5, 0.95),
+    ) -> pd.DataFrame:
+        """The score band of every matrix cell, over its parameter ensemble.
+
+        What :meth:`pivot` is for the best parameter set, for the whole
+        ensemble: the quantiles of the score over the retained sets, which is
+        the comparison to make when the point scores are close.
+
+        Parameters
+        ----------
+        period
+            The period to compare on. Default: ``'validation'``.
+        metric
+            Restrict to one evaluation metric. Default: all.
+        quantiles
+            The quantiles of the score to report.
+
+        Returns
+        -------
+        pandas.DataFrame
+            Dimensions as rows, ``(eval_transform, eval_metric, quantile)`` as
+            columns.
+        """
+        table = self.assess_ensemble()
+        table = table[table["period"] == period]
+        if metric is not None:
+            table = table[table["eval_metric"] == metric]
+        if table.empty:
+            raise ConfigurationError(
+                f"No ensemble score for the '{period}' period"
+                + (f" and the '{metric}' metric" if metric else "")
+                + ".",
+                item_name="period",
+                item_value=period,
+                reason="No ensemble score to compare",
+            )
+        index = [d for d in self.dimensions if d in table.columns]
+        pivot = table.pivot_table(
+            index=index,
+            columns=["eval_transform", "eval_metric"],
+            values="score",
+            aggfunc=[
+                *(_quantile_aggregator(q) for q in quantiles),
+            ],
+        )
+        # The aggregation level is named after the quantile, and moved last so
+        # the table reads 'transform, metric, quantile'.
+        pivot.columns = pivot.columns.set_names("quantile", level=0)
+        return pivot.reorder_levels([1, 2, 0], axis=1).sort_index(axis=1)
+
     def pivot(
         self,
         period: str = "validation",
@@ -554,6 +683,38 @@ def _uncalibrated_record(project: Any, calibration: dict) -> dict:
         # The mean over the transforms when several are combined.
         "score": float(table.loc["calibration"].mean()),
         "parameters": {name: project.parameters.get(name) for name in names},
+    }
+
+
+def _run_job_ensemble(
+    project: Any, metrics: list[str], transforms: list
+) -> dict | None:
+    """Run the job's parameter ensemble, as the record carries it.
+
+    ``None`` when the job declares no ``ensemble`` section, or when it declares
+    one that selects out of a calibration but was not calibrated (a
+    ``repetitions: 0`` job): there is then nothing to select from, and the job
+    is still assessed on its single parameter set.
+    """
+    if project.ensemble is None:
+        return None
+    if project.parameter_sets is None and not project.parameter_sets_file.is_file():
+        logger.warning(
+            "No parameter sets to run: the job declares an 'ensemble' section "
+            "but was not calibrated and no '%s' holds sets.",
+            project.parameter_sets_file.name,
+        )
+        return None
+
+    run = project.run_ensemble(metrics=metrics, transforms=transforms)
+    long = run.scores_long() if run.scores is not None else None
+    return {
+        "ensemble": {
+            "size": len(run),
+            "skipped": len(run.skipped),
+            "file": str(project.parameter_sets_file),
+        },
+        "ensemble_scores": ([] if long is None else long.to_dict(orient="records")),
     }
 
 

@@ -7,6 +7,7 @@ all::
     hydrobricks init                 # interactive wizard, writes project.yaml
     hydrobricks validate project.yaml
     hydrobricks run project.yaml
+    hydrobricks run project.yaml --ensemble          # + the parameter ensemble
 
     hydrobricks study list study.yaml       # the comparison matrix's jobs
     hydrobricks study run study.yaml <job>  # one job (parallelize per process)
@@ -88,6 +89,18 @@ def main(argv: list[str] | None = None) -> int:
         help="Run the model described by a project file and report the scores.",
     )
     parser_run.add_argument("project", help="Path to the project file.")
+    parser_run.add_argument(
+        "--ensemble",
+        action="store_true",
+        help="Also run every parameter set of the project's 'ensemble' "
+        "section and write the uncertainty band to <output>/ensemble/.",
+    )
+    parser_run.add_argument(
+        "--parameter-sets",
+        metavar="CSV",
+        help="Run the parameter sets of this CSV file (implies --ensemble; "
+        "overrides the file the 'ensemble' section declares).",
+    )
 
     parser_study = subparsers.add_parser(
         "study",
@@ -149,6 +162,12 @@ def main(argv: list[str] | None = None) -> int:
         "--period",
         default="validation",
         help="Period for the printed pivot (default: validation).",
+    )
+    study_assess.add_argument(
+        "--ensemble",
+        action="store_true",
+        help="Aggregate the parameter ensembles too (results/"
+        "ensemble_scores.csv) and print the score band per cell.",
     )
 
     args = parser.parse_args(argv)
@@ -213,6 +232,34 @@ def _cmd_run(args: argparse.Namespace) -> int:
         )
         print("\nScores against the observed discharge:")
         print(scores.to_string(float_format=lambda x: f"{x:.3f}"))
+
+    if args.ensemble or args.parameter_sets:
+        return _run_project_ensemble(project, args)
+    return 0
+
+
+def _run_project_ensemble(project, args: argparse.Namespace) -> int:
+    """Run the project's parameter ensemble and report its spread."""
+    if project.ensemble is None and not args.parameter_sets:
+        print(
+            "\nError: the project file declares no 'ensemble' section; add one "
+            "or pass --parameter-sets.",
+            file=sys.stderr,
+        )
+        return 2
+
+    sets = args.parameter_sets
+    print("\nRunning the parameter ensemble...")
+    run = project.run_ensemble(sets=sets)
+    print(f"  {len(run)} parameter set(s) run, {len(run.skipped)} skipped.")
+    print(f"  written to {project.output_dir / 'ensemble'}")
+    if run.scores is not None:
+        print("\nScore spread over the parameter sets:")
+        print(run.score_summary().to_string(float_format=lambda x: f"{x:.3f}"))
+    if run.discharge is not None and project.observations is not None:
+        coverage = run.coverage(project.observations, project.periods)
+        print("\nObservations inside the 5-95 % band:")
+        print(coverage.to_string(float_format=lambda x: f"{x:.3f}"))
     return 0
 
 
@@ -270,6 +317,17 @@ def _cmd_study(args: argparse.Namespace) -> int:
     print(f"\nComparison on the {args.period} period:")
     pivot = study.pivot(period=args.period)
     print(pivot.to_string(float_format=lambda x: f"{x:.3f}"))
+
+    if args.ensemble:
+        table = study.assess_ensemble()
+        print(
+            f"\nAggregated {table['job_id'].nunique()} ensemble(s) "
+            f"({table['set_id'].nunique()} set(s) at most) into "
+        )
+        print(f"  {study.results_dir / 'ensemble_scores.csv'}")
+        print(f"\nScore band on the {args.period} period:")
+        band = study.band(period=args.period)
+        print(band.to_string(float_format=lambda x: f"{x:.3f}"))
     return 0
 
 

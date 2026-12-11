@@ -254,6 +254,55 @@ def mjd_to_datetime(mjd: np.ndarray) -> np.ndarray:
     )
 
 
+def run_model_once(
+    model: Any,
+    parameters: Any,
+    forcing: Any = None,
+    respatialize: bool = False,
+) -> None:
+    """
+    Run an already set-up model once with the current parameter values.
+
+    The single place where a parameter set meets the model, shared by the
+    calibration (one call per iteration) and the ensemble runs, so that the two
+    cannot drift apart. The model resets its own state at every run.
+
+    Parameters
+    ----------
+    model
+        A model that has been ``setup()``, with its forcing already attached
+        (unless ``respatialize`` is True).
+    parameters
+        The parameter set holding the values to run with.
+    forcing
+        The forcing, required when ``respatialize`` is True.
+    respatialize
+        Whether the forcing operations must be replayed before the run. They
+        must whenever one of the varied parameters feeds the spatialization
+        (``ParameterSet.is_for_forcing``, e.g. a precipitation correction
+        factor): its new value only reaches the model through the forcing.
+        Otherwise the forcing already attached to the model is reused, which
+        copies nothing.
+
+    Raises
+    ------
+    ModelError
+        If the forcing must be replayed but none was given.
+    """
+    if not respatialize:
+        model.run(parameters=parameters)
+        return
+
+    if forcing is None:
+        raise ModelError(
+            "The forcing must be given to be spatialized again: one of the "
+            "varied parameters feeds the forcing spatialization.",
+            is_initialized=True,
+        )
+    forcing.apply_operations(parameters, apply_to_all=False)
+    model.run(parameters=parameters, forcing=forcing)
+
+
 def compute_area(shapefile: pd.DataFrame) -> float:
     """
     Compute the total area of geometries in a shapefile-like DataFrame.

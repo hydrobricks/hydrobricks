@@ -10,6 +10,7 @@ import numpy as np
 
 from hydrobricks._exceptions import ConfigurationError, DataError, ModelError
 from hydrobricks._optional import HAS_PATHOS, spotpy
+from hydrobricks._utils import run_model_once
 from hydrobricks.evaluation.metrics import (  # evaluate re-exported
     evaluate,
     is_error_metric,
@@ -1101,12 +1102,9 @@ class SpotpySetup:
             logger.debug(f"  Model {model_idx}: running simulation")
 
             try:
-                if self.random_forcing:
-                    logger.debug("    Applying random forcing operations")
-                    forcing.apply_operations(params, apply_to_all=False)
-                    model.run(parameters=params, forcing=forcing)
-                else:
-                    model.run(parameters=params)
+                # Shared with the ensemble runs (hydrobricks.ensemble), so that
+                # the way a parameter set reaches the model is defined once.
+                run_model_once(model, params, forcing, respatialize=self.random_forcing)
                 subbasin = (
                     self._obs_subbasins[model_idx]
                     if model_idx < len(self._obs_subbasins)

@@ -94,6 +94,30 @@ _REJECTED_LIMIT = -_WORST_PENALTY / 2
 _DEGENERATE_SPREAD = 0.01
 
 
+def parameter_ranges(
+    parameters: ParameterSet | None, names: Sequence[str]
+) -> dict[str, tuple[float, float]]:
+    """The ``(min, max)`` range of each named parameter that has a scalar one.
+
+    The ranges an ensemble is measured against (deduplication tolerance,
+    coverage of the parameter space). Unknown names, monthly parameters and
+    parameters without bounds are left out.
+    """
+    ranges: dict[str, tuple[float, float]] = {}
+    if parameters is None:
+        return ranges
+    for name in names:
+        if not parameters.has(str(name)):
+            continue
+        index = parameters._get_parameter_index(str(name))
+        low = parameters.parameters.loc[index, "min"]
+        high = parameters.parameters.loc[index, "max"]
+        if low is None or high is None or isinstance(low, list):
+            continue
+        ranges[str(name)] = (float(low), float(high))
+    return ranges
+
+
 def _score_columns(columns: Sequence[str]) -> list[str]:
     """The score columns of a table, in order ('score', or 'score1', ...)."""
     if "score" in columns:
@@ -327,17 +351,8 @@ class ParameterEnsemble:
 
         parameters = trainer._resolve_parameters(sampler, parameters)
         results = trainer.get_results(sampler, parameters)
-        ranges = {}
-        if parameters is not None:
-            for name in results.columns:
-                if str(name).startswith("score") or not parameters.has(str(name)):
-                    continue
-                index = parameters._get_parameter_index(str(name))
-                low = parameters.parameters.loc[index, "min"]
-                high = parameters.parameters.loc[index, "max"]
-                if low is not None and high is not None:
-                    if not isinstance(low, list):
-                        ranges[str(name)] = (float(low), float(high))
+        names = [str(n) for n in results.columns if not str(n).startswith("score")]
+        ranges = parameter_ranges(parameters, names)
         return cls.from_results(results, ranges=ranges, **selection)
 
     @classmethod
@@ -612,16 +627,7 @@ class ParameterEnsemble:
             known — ``range_covered``, the fraction of the sampled range the
             sets span.
         """
-        ranges = dict(self.ranges)
-        if parameters is not None:
-            for name in self._parameters:
-                if name in ranges or not parameters.has(name):
-                    continue
-                index = parameters._get_parameter_index(name)
-                low = parameters.parameters.loc[index, "min"]
-                high = parameters.parameters.loc[index, "max"]
-                if low is not None and high is not None and not isinstance(low, list):
-                    ranges[name] = (float(low), float(high))
+        ranges = {**parameter_ranges(parameters, self._parameters), **self.ranges}
 
         rows = {}
         for name in self._parameters:
@@ -824,12 +830,25 @@ class EnsembleRun:
         pandas.DataFrame
             One row per period, with:
 
+            - ``nominal``: the share the band should contain: ``upper -
+              lower``, or for the envelope of the sets (``lower=0, upper=1``)
+              ``(n - 1) / (n + 1)`` for ``n`` sets - the chance that a new
+              member falls between the extremes of ``n`` others (0.82 for 10
+              sets, not 1);
             - ``coverage``: the share of the observations inside the band;
             - ``below`` / ``above``: the share under it (the model too high)
               and over it (the model too low);
             - ``band_width``: its mean width, in the units of the discharge;
             - ``relative_width``: that width over the mean observed discharge,
               comparable between catchments;
+            - ``interval_score``: the mean interval score (Gneiting and
+              Raftery, 2007) - the band width plus, for every observation
+              outside it, its distance to the band divided by the tail share
+              (``lower``, ``1 - upper``, or ``1 / (n + 1)`` for an envelope
+              edge). Lower is better. It weighs width against misses, so a band
+              cannot score well just by being wide (``coverage``) or narrow
+              (``band_width``); ``relative_interval_score`` is it over the mean
+              observed discharge;
             - ``coverage_high`` / ``coverage_low``: the coverage of the high
               flows (observations above their 90th percentile in the period)
               and of the low flows (below their 10th), where a band usually
@@ -847,6 +866,7 @@ class EnsembleRun:
         low = self.discharge.quantile(lower, axis=1)
         high = self.discharge.quantile(upper, axis=1)
         observed = _observed_series(observations).reindex(time)
+        tails = _tail_shares(lower, upper, self.discharge.shape[1])
 
         spans = {"simulation": None}
         if periods is not None:
@@ -858,7 +878,7 @@ class EnsembleRun:
                 mask = np.ones(len(time), dtype=bool)
             else:
                 mask = period.mask(time)
-            rows[name] = _coverage_row(observed[mask], low[mask], high[mask])
+            rows[name] = _coverage_row(observed[mask], low[mask], high[mask], tails)
         return pd.DataFrame.from_dict(rows, orient="index")
 
     def plot(
@@ -941,9 +961,12 @@ class EnsembleRun:
 
         if ax is None:
             _, ax = plt.subplots(figsize=(11, 4.5))
-        band_label = (
-            f"{100 * lower:g}-{100 * upper:g} % band ({discharge.shape[1]} sets)"
-        )
+        if (lower, upper) == (0.0, 1.0):
+            band_label = f"envelope of the {discharge.shape[1]} sets"
+        else:
+            band_label = (
+                f"{100 * lower:g}-{100 * upper:g} % band ({discharge.shape[1]} sets)"
+            )
         ax.fill_between(
             dates,
             low,
@@ -1246,34 +1269,67 @@ def _observed_series(observations: Any) -> pd.Series:
     return series[~series.index.duplicated()]
 
 
-def _coverage_row(observed: pd.Series, low: pd.Series, high: pd.Series) -> dict:
+def _tail_shares(lower: float, upper: float, n_sets: int) -> tuple[float, float]:
+    """The share of a band's distribution left out below and above it.
+
+    ``lower`` and ``1 - upper`` for a quantile band. An edge at 0 or 1 is an
+    extreme of the sets, which a new member passes with a chance of
+    ``1 / (n + 1)``: the envelope of ``n`` sets holds ``(n - 1) / (n + 1)``.
+    """
+    edge = 1.0 / (n_sets + 1)
+    return (lower if lower > 0 else edge, 1.0 - upper if upper < 1 else edge)
+
+
+def _coverage_row(
+    observed: pd.Series,
+    low: pd.Series,
+    high: pd.Series,
+    tails: tuple[float, float],
+) -> dict:
     """The coverage figures of one window (see EnsembleRun.coverage)."""
     valid = observed.notna().to_numpy()
     obs = observed.to_numpy()[valid]
     low = low.to_numpy()[valid]
     high = high.to_numpy()[valid]
+    nominal = 1.0 - tails[0] - tails[1]
     if not len(obs):
         return {
+            "nominal": nominal,
             "coverage": np.nan,
             "below": np.nan,
             "above": np.nan,
             "band_width": np.nan,
             "relative_width": np.nan,
+            "interval_score": np.nan,
+            "relative_interval_score": np.nan,
             "coverage_high": np.nan,
             "coverage_low": np.nan,
             "n": 0,
         }
     inside = (obs >= low) & (obs <= high)
-    width = float(np.mean(high - low))
+    widths = high - low
+    width = float(np.mean(widths))
+    # Gneiting & Raftery (2007), eq. 43, with one tail share per side so that
+    # asymmetric bands and envelope edges are scored consistently.
+    score = float(
+        np.mean(
+            widths
+            + np.maximum(low - obs, 0.0) / tails[0]
+            + np.maximum(obs - high, 0.0) / tails[1]
+        )
+    )
     mean_obs = float(np.mean(obs))
     flows_high = obs > np.quantile(obs, 0.9)
     flows_low = obs < np.quantile(obs, 0.1)
     return {
+        "nominal": nominal,
         "coverage": float(inside.mean()),
         "below": float((obs < low).mean()),
         "above": float((obs > high).mean()),
         "band_width": width,
         "relative_width": width / mean_obs if mean_obs > 0 else np.nan,
+        "interval_score": score,
+        "relative_interval_score": score / mean_obs if mean_obs > 0 else np.nan,
         "coverage_high": (
             float(inside[flows_high].mean()) if flows_high.any() else np.nan
         ),

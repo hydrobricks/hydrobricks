@@ -14,6 +14,7 @@ all::
     hydrobricks study run study.yaml <job>  # one job (parallelize per process)
     hydrobricks study run study.yaml --all --workers 70
     hydrobricks study assess study.yaml     # aggregate + comparison pivot
+    hydrobricks study combine study.yaml --across calibration.seed
 
 ``init`` asks a short series of questions (proposing answers sniffed from the
 CSV files: column names, date formats, data period) and writes a commented
@@ -185,6 +186,43 @@ def main(argv: list[str] | None = None) -> int:
         "ensemble_scores.csv) and print the score band per cell.",
     )
 
+    study_combine = study_subparsers.add_parser(
+        "combine",
+        help="Run one ensemble per cell out of the jobs of a dimension (e.g. "
+        "the best set of each calibration seed) and report its coverage.",
+    )
+    study_combine.add_argument("study", help="Path to the study file.")
+    study_combine.add_argument(
+        "--across",
+        required=True,
+        help="The dimension whose jobs are combined (e.g. calibration.seed).",
+    )
+    study_combine.add_argument(
+        "--how",
+        choices=["best", "pooled"],
+        default="best",
+        help="best: the best set of each job (default); pooled: the best of "
+        "the sets every job retained.",
+    )
+    study_combine.add_argument(
+        "--keep", type=int, default=None, help="Sets kept per cell."
+    )
+    study_combine.add_argument(
+        "--dedup-tol",
+        type=float,
+        default=0.0,
+        help="Drop sets within this fraction of the ranges of another.",
+    )
+    study_combine.add_argument("--name", help="Name of the combination.")
+    study_combine.add_argument(
+        "--workers", type=int, default=1, metavar="N", help="Sets run at once."
+    )
+    study_combine.add_argument(
+        "--period",
+        default="validation",
+        help="Period for the printed coverage (default: validation).",
+    )
+
     args = parser.parse_args(argv)
     try:
         if args.command == "init":
@@ -311,6 +349,9 @@ def _cmd_study(args: argparse.Namespace) -> int:
         print(f"'{args.study}' is valid: all {len(study.jobs)} job(s) can run.")
         return 0
 
+    if args.study_command == "combine":
+        return _combine_study(study, args)
+
     if args.study_command == "run":
         if args.all == (args.job_id is not None):
             print(
@@ -355,6 +396,40 @@ def _cmd_study(args: argparse.Namespace) -> int:
     return 0
 
 
+def _combine_study(study, args: argparse.Namespace) -> int:
+    """Combine the jobs of a dimension into ensembles and print the coverage."""
+    table = study.combine_ensembles(
+        across=args.across,
+        how=args.how,
+        keep=args.keep,
+        dedup_tol=args.dedup_tol,
+        name=args.name,
+        workers=args.workers,
+    )
+    name = table["combination"].iloc[0] if not table.empty else args.name
+    print(
+        f"Combined '{args.across}' ({args.how}) into {table['cell'].nunique()} "
+        f"cell(s): {study.output_dir / 'combined' / str(name)}"
+    )
+    rows = table[table["period"] == args.period]
+    if not rows.empty:
+        columns = [
+            "sets",
+            "nominal",
+            "coverage",
+            "below",
+            "above",
+            "relative_width",
+            "relative_interval_score",
+        ]
+        print(f"\nCoverage on the {args.period} period:")
+        print(
+            rows.set_index("cell")[columns].to_string(float_format=lambda x: f"{x:.3f}")
+        )
+    print(f"  {study.results_dir / f'combined_{name}_coverage.csv'}")
+    return 0
+
+
 def _print_coverage(study, period: str) -> None:
     """The band coverage per job on one period, when the jobs recorded it."""
     from hydrobricks._exceptions import ConfigurationError
@@ -369,17 +444,22 @@ def _print_coverage(study, period: str) -> None:
     lower, upper = table["lower"].iloc[0], table["upper"].iloc[0]
     index = [d for d in study.dimensions if d in table.columns]
     columns = [
+        "nominal",
         "coverage",
         "below",
         "above",
         "relative_width",
+        "relative_interval_score",
         "coverage_high",
         "coverage_low",
     ]
-    print(
-        f"\nObservations inside the {100 * lower:g}-{100 * upper:g} % band on "
-        f"the {period} period (nominal {upper - lower:.2f}):"
+    columns = [c for c in columns if c in table.columns]  # older records
+    band = (
+        "envelope of the sets"
+        if (lower, upper) == (0, 1)
+        else f"{100 * lower:g}-{100 * upper:g} % band"
     )
+    print(f"\nObservations inside the {band} on the {period} period:")
     print(table.set_index(index)[columns].to_string(float_format=lambda x: f"{x:.3f}"))
     print(f"  {study.results_dir / 'ensemble_coverage.csv'}")
 

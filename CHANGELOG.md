@@ -5,6 +5,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## Unreleased
+
+### Added
+
+- Ensemble coverage: the interval score (Gneiting and Raftery, 2007), absolute and relative to the mean observed discharge, to rank bands by width and misses together; the nominal share of the envelope of n sets (`lower=0, upper=1`) is `(n-1)/(n+1)` instead of 1. `hydrobricks study assess --ensemble` prints the relative interval score.
+- `Study.combine_ensembles(across=..., how='best'|'pooled')` and `hydrobricks study combine`: one ensemble per matrix cell out of the parameter sets the jobs of a dimension retained (e.g. the best set of each calibration seed, or the best sets pooled over the seeds), or within each job (`across=None`), with no further calibration.
+
+
 ## 0.9.7 - 2026-12-11
 
 ### Added

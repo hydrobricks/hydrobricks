@@ -611,6 +611,163 @@ class Study:
         table.to_csv(self.results_dir / "ensemble_coverage.csv", index=False)
         return table
 
+    def combine_ensembles(
+        self,
+        across: str | None,
+        how: str = "best",
+        keep: int | None = None,
+        dedup_tol: float = 0.0,
+        name: str | None = None,
+        workers: int = 1,
+    ) -> pd.DataFrame:
+        """Run one ensemble per matrix cell, out of the jobs of a dimension.
+
+        The jobs that differ only by ``across`` (typically the calibration
+        seed) are calibrations of the same setup; their parameter sets are
+        gathered into one ensemble per remaining cell, which is run over the
+        full span and scored like a job's own ensemble:
+
+        - ``how='best'``: the best set of each job - one optimum per
+          calibration (e.g. 10 DDS seeds give 10 sets);
+        - ``how='pooled'``: the sets each job retained (its ``ensemble``
+          section), selected again together - the best ``keep`` of all the
+          calibrations. A job's retained sets are its best ones, so this is the
+          best ``keep`` of the pooled samples without any calibration database.
+
+        With ``across=None`` every job is its own cell: ``how='pooled'`` then
+        selects again among the sets the job retained, e.g. the best 10 of its
+        best 100 as they come, or the best 10 that differ from one another
+        (``dedup_tol``) - two ensembles out of one calibration.
+
+        Parameters
+        ----------
+        across
+            The matrix dimension the jobs are combined over, or ``None`` to
+            select again within each job.
+        how
+            ``'best'`` or ``'pooled'``.
+        keep
+            The sets kept per cell. Default: all for ``'best'``, the number of
+            combined jobs for ``'pooled'``.
+        dedup_tol
+            Drop the sets repeating another within this fraction of the
+            parameter ranges (see :meth:`ParameterEnsemble.select
+            <hydrobricks.ParameterEnsemble.select>`); two seeds may reach the
+            same optimum.
+        name
+            The name of the combination, in the output paths. Default:
+            ``'<how>_<across>'`` (``'<how>_job'`` without ``across``).
+        workers
+            Sets run at the same time per cell (see :meth:`Project.run_ensemble
+            <hydrobricks.Project.run_ensemble>`).
+
+        Returns
+        -------
+        pandas.DataFrame
+            The coverage of every cell's band, one row per cell and period
+            (the matrix dimensions but ``across``, ``combination``, ``cell``,
+            ``sets``, ``period`` and the coverage figures). Each cell's ensemble
+            is written to ``<output>/combined/<name>/<cell>/ensemble/``; the
+            coverage and the per-set scores of all the cells to
+            ``results/combined_<name>_coverage.csv`` and ``..._scores.csv``.
+        """
+        from hydrobricks.ensemble import SET_ID, ParameterEnsemble, parameter_ranges
+        from hydrobricks.project import load_project
+
+        if across is not None and across not in self.dimensions:
+            raise ConfigurationError(
+                f"'{across}' is not a dimension of the study "
+                f"({', '.join(self.dimensions)}).",
+                item_name="across",
+                item_value=across,
+                reason="Unknown dimension",
+            )
+        if how not in ("best", "pooled"):
+            raise ConfigurationError(
+                f"how must be 'best' or 'pooled', got {how!r}.",
+                item_name="how",
+                item_value=how,
+                reason="Unknown combination",
+            )
+        name = _sanitize(name or f"{how}_{across or 'job'}")
+        others = [d for d in self.dimensions if d != across]
+
+        groups: dict[str, list[tuple[StudyJob, dict]]] = {}
+        for job in self.jobs:
+            record_file = self.results_dir / f"{job.id}.json"
+            if not record_file.is_file():
+                continue
+            record = json.loads(record_file.read_text(encoding="utf-8"))
+            cell = "__".join(_sanitize(job.values[d]) for d in others) or "all"
+            groups.setdefault(cell, []).append((job, record))
+        if not groups:
+            raise ConfigurationError(
+                f"No finished job in '{self.results_dir}' to combine.",
+                item_name="across",
+                reason="No finished job",
+            )
+
+        metrics = self.evaluation.get("metrics") or None
+        transforms = self.evaluation.get("transforms") or None
+        coverage_rows: list[dict] = []
+        score_rows: list[dict] = []
+        # The cells often differ only by how they were calibrated (seed,
+        # algorithm): one built project serves all those, as building one
+        # (the forcing above all) costs far more than running a few sets.
+        projects: dict[str, Any] = {}
+        for cell, members in groups.items():
+            job = members[0][0]
+            signature = _run_signature(job.config)
+            if signature not in projects:
+                config = copy.deepcopy(job.config)
+                config["output"] = str(self.output_dir / "combined" / name / cell)
+                projects[signature] = load_project(config, base_dir=self.base_dir)
+            project = projects[signature]
+            project.output_dir = self.output_dir / "combined" / name / cell
+
+            pooled = _combined_sets(members, how)
+            ranges = parameter_ranges(project.parameters, pooled.parameter_names)
+            pooled = ParameterEnsemble(pooled.table, ranges=ranges)
+            limit = keep
+            if limit is None and how == "pooled":
+                limit = len(members)
+            if limit is not None or dedup_tol > 0:
+                pooled = pooled.select(keep=limit, dedup_tol=dedup_tol)
+            table = pooled.table.copy()
+            table[SET_ID] = range(len(table))
+            ensemble = ParameterEnsemble(table, ranges=ranges, name=f"{name}/{cell}")
+
+            run = project.run_ensemble(
+                sets=ensemble,
+                metrics=metrics,
+                transforms=transforms,
+                workers=workers,
+            )
+            labels = {
+                **{d: job.values[d] for d in others},
+                "combination": name,
+                "cell": cell,
+                "sets": len(run),
+            }
+            coverage = project.ensemble_coverage(run)
+            if coverage is not None:
+                for period, row in coverage.to_dict(orient="index").items():
+                    coverage_rows.append(
+                        {**labels, "period": str(period), **_plain(row)}
+                    )
+            if run.scores is not None:
+                for row in run.scores_long().to_dict(orient="records"):
+                    score_rows.append({**labels, **row})
+
+        prefix = self.results_dir / f"combined_{name}"
+        self.results_dir.mkdir(parents=True, exist_ok=True)
+        if score_rows:
+            pd.DataFrame(score_rows).to_csv(f"{prefix}_scores.csv", index=False)
+        table = pd.DataFrame(coverage_rows)
+        if not table.empty:
+            table.to_csv(f"{prefix}_coverage.csv", index=False)
+        return table
+
     def band(
         self,
         period: str = "validation",
@@ -768,6 +925,60 @@ def _run_job_ensemble(
             ]
         ),
     }
+
+
+def _run_signature(config: dict) -> str:
+    """What a run of given parameter sets depends on in a job configuration.
+
+    Everything but how the job was calibrated and where it writes.
+    """
+    relevant = {
+        key: value
+        for key, value in config.items()
+        if key not in ("calibration", "output")
+    }
+    return json.dumps(relevant, sort_keys=True, default=str)
+
+
+def _combined_sets(members: list, how: str) -> Any:
+    """The parameter sets of the jobs of one cell, with their scores.
+
+    ``source`` records the job each set comes from.
+    """
+    from hydrobricks.ensemble import ParameterEnsemble
+
+    frames = []
+    for job, record in members:
+        if how == "best":
+            frames.append(
+                pd.DataFrame(
+                    [
+                        {
+                            "score": record["calibration_score"],
+                            **record["best_parameters"],
+                            "source": job.id,
+                        }
+                    ]
+                )
+            )
+            continue
+        info = record.get("ensemble")
+        if not info or not Path(info["file"]).is_file():
+            raise ConfigurationError(
+                f"Job '{job.id}' retained no parameter sets to pool: give the "
+                "jobs an 'ensemble' section that selects sets (e.g. keep: 10), "
+                "or combine with how='best'.",
+                item_name="how",
+                item_value=how,
+                reason="No retained sets",
+            )
+        table = ParameterEnsemble.from_csv(info["file"]).table.copy()
+        table["source"] = job.id
+        frames.append(table)
+    table = pd.concat(frames, ignore_index=True).drop(
+        columns=["set_id"], errors="ignore"
+    )
+    return ParameterEnsemble(table)
 
 
 def _plain(row: dict) -> dict:

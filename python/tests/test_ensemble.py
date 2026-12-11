@@ -321,15 +321,19 @@ def test_coverage_figures_and_alignment_by_date(tmp_path):
     )
     complete = run.coverage(project.observations, project.periods)
     assert list(complete.columns) == [
+        "nominal",
         "coverage",
         "below",
         "above",
         "band_width",
         "relative_width",
+        "interval_score",
+        "relative_interval_score",
         "coverage_high",
         "coverage_low",
         "n",
     ]
+    assert np.allclose(complete["nominal"], 0.9)
     shares = complete[["coverage", "below", "above"]].sum(axis=1)
     assert np.allclose(shares, 1.0)
     assert (complete["relative_width"] > 0).all()
@@ -348,6 +352,37 @@ def test_coverage_figures_and_alignment_by_date(tmp_path):
 
     with pytest.raises(hb.ConfigurationError):
         run.coverage(project.observations, lower=0.9, upper=0.1)
+
+
+def test_interval_score_and_nominal_share_by_hand():
+    """Three sets, four days: the envelope holds (n-1)/(n+1) = 0.5 nominally,
+    and every miss costs its distance over the tail share 1/(n+1) = 0.25."""
+    days = pd.date_range("2000-01-01", periods=4)
+    run = hb.EnsembleRun(
+        ensemble=hb.ParameterEnsemble(pd.DataFrame({"a": [1.0, 2.0, 3.0]})),
+        discharge=pd.DataFrame(
+            {0: [1.0, 1.0, 1.0, 1.0], 1: [2.0, 2.0, 2.0, 2.0], 2: [3.0] * 4},
+            index=days,
+        ),
+    )
+    # Inside, inside (on the edge), 0.5 below, 1 above.
+    observed = _Observations(pd.Series([2.0, 3.0, 0.5, 4.0], index=days))
+
+    envelope = run.coverage(observed, lower=0.0, upper=1.0).loc["simulation"]
+    assert envelope["nominal"] == pytest.approx(0.5)
+    assert envelope["coverage"] == pytest.approx(0.5)
+    assert envelope["below"] == pytest.approx(0.25)
+    assert envelope["above"] == pytest.approx(0.25)
+    assert envelope["band_width"] == pytest.approx(2.0)
+    # Mean of 2 + 2 + (2 + 0.5 / 0.25) + (2 + 1 / 0.25) = 14 / 4.
+    assert envelope["interval_score"] == pytest.approx(3.5)
+    assert envelope["relative_interval_score"] == pytest.approx(3.5 / 2.375)
+
+    # A 25-75 % band: [1.5, 2.5], tails 0.25 each side.
+    quartiles = run.coverage(observed, lower=0.25, upper=0.75).loc["simulation"]
+    assert quartiles["nominal"] == pytest.approx(0.5)
+    # 1 + (1 + 0.5 / 0.25) + (1 + 1 / 0.25) + (1 + 1.5 / 0.25), over 4 days.
+    assert quartiles["interval_score"] == pytest.approx(16.0 / 4)
 
 
 def test_run_ensemble_restores_values_and_writes_everything(tmp_path):
@@ -516,6 +551,8 @@ def test_plot_windows_and_options(tmp_path, plt):
 
     _, existing = plt.subplots()
     assert run.plot(ax=existing, lower=0.25, upper=0.75, median=False) is existing
+    envelope = run.plot(lower=0.0, upper=1.0)
+    assert envelope.get_legend().get_texts()[0].get_text() == "envelope of the 3 sets"
 
     with pytest.raises(hb.ConfigurationError) as excinfo:
         run.plot(period="validation")
@@ -993,6 +1030,104 @@ def test_study_job_runs_its_parameter_ensemble(tmp_path):
     )
     assert coverage["upper"].iloc[0] == 0.95
     assert ((coverage["coverage"] >= 0) & (coverage["coverage"] <= 1)).all()
+
+
+def _seeded_study(tmp_path, **base):
+    """Three calibrations of the same setup, differing by their seed."""
+    config = demo_study(tmp_path, **base)
+    config["matrix"]["calibration.seed"] = [11, 12, 13]
+    return hb.load_study(config, base_dir=TEST_FILES_DIR)
+
+
+def test_study_combines_the_best_set_of_each_seed(tmp_path):
+    pytest.importorskip("spotpy")
+    study = _seeded_study(tmp_path, ensemble={"keep": 2, "quantiles": [0, 1]})
+    study.run_all()
+
+    table = study.combine_ensembles(across="calibration.seed", how="best")
+    assert set(table["period"]) == {"calibration", "validation", "simulation"}
+    assert (table["sets"] == 3).all()
+    assert (table["combination"] == "best_calibration.seed").all()
+    assert (table["cell"] == "nse").all()
+    assert "calibration.seed" not in table.columns
+    # The envelope of 3 sets holds (3 - 1) / (3 + 1) of the observations.
+    assert np.allclose(table["nominal"], 0.5)
+    assert {"coverage", "interval_score", "relative_interval_score"} <= set(
+        table.columns
+    )
+
+    out = study.output_dir / "combined" / "best_calibration.seed" / "nse"
+    sets = pd.read_csv(out / "ensemble" / "parameter_sets.csv")
+    assert sorted(sets["source"]) == sorted(job.id for job in study.jobs)
+    # The best set of each seed, with its calibration score.
+    for _, row in sets.iterrows():
+        record = json.loads(
+            (study.results_dir / f"{row['source']}.json").read_text(encoding="utf-8")
+        )
+        assert row["score"] == pytest.approx(record["calibration_score"])
+        assert row["a_snow"] == pytest.approx(record["best_parameters"]["a_snow"])
+    assert (study.results_dir / "combined_best_calibration.seed_coverage.csv").is_file()
+    assert (study.results_dir / "combined_best_calibration.seed_scores.csv").is_file()
+
+
+def test_study_pools_the_retained_sets_of_the_seeds(tmp_path):
+    pytest.importorskip("spotpy")
+    study = _seeded_study(tmp_path, ensemble={"keep": 2})
+    study.run_all()
+
+    table = study.combine_ensembles(
+        across="calibration.seed", how="pooled", name="pool"
+    )
+    assert (table["sets"] == 3).all()  # one per seed by default
+    sets = pd.read_csv(
+        study.output_dir
+        / "combined"
+        / "pool"
+        / "nse"
+        / "ensemble"
+        / "parameter_sets.csv"
+    )
+    # The best 3 of the 6 retained sets (2 per seed), best first.
+    retained = pd.concat(
+        pd.read_csv(study.output_dir / "jobs" / job.id / "parameter_sets.csv")
+        for job in study.jobs
+    )
+    assert list(sets["score"]) == pytest.approx(
+        sorted(retained["score"], reverse=True)[:3]
+    )
+    assert list(sets["set_id"]) == [0, 1, 2]
+
+    # Within each job: the best set of its 2 retained ones, one cell per job.
+    alone = study.combine_ensembles(across=None, how="pooled", keep=1)
+    assert sorted(alone["cell"].unique()) == sorted(job.id for job in study.jobs)
+    assert (alone["sets"] == 1).all()
+    assert (alone["combination"] == "pooled_job").all()
+    # One project serves the three jobs (they differ by their seed only), each
+    # cell still writes to its own folder.
+    for job in study.jobs:
+        folder = study.output_dir / "combined" / "pooled_job" / job.id / "ensemble"
+        assert len(pd.read_csv(folder / "parameter_sets.csv")) == 1
+        assert (folder / "coverage.csv").is_file()
+    assert "calibration.seed" in alone.columns
+
+    with pytest.raises(hb.ConfigurationError) as excinfo:
+        study.combine_ensembles(across="seed")
+    assert "not a dimension of the study" in str(excinfo.value)
+    with pytest.raises(hb.ConfigurationError) as excinfo:
+        study.combine_ensembles(across="calibration.seed", how="mean")
+    assert "'best' or 'pooled'" in str(excinfo.value)
+
+
+def test_study_pooling_needs_retained_sets(tmp_path):
+    pytest.importorskip("spotpy")
+    study = _seeded_study(tmp_path)
+    study.run_all()
+    with pytest.raises(hb.ConfigurationError) as excinfo:
+        study.combine_ensembles(across="calibration.seed", how="pooled")
+    assert "retained no parameter sets to pool" in str(excinfo.value)
+    # The best set of each seed needs nothing but the job records.
+    table = study.combine_ensembles(across="calibration.seed")
+    assert (table["sets"] == 3).all()
 
 
 def test_study_without_ensemble_says_so(tmp_path):

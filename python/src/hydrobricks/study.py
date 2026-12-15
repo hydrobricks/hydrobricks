@@ -725,7 +725,7 @@ class Study:
             project = projects[signature]
             project.output_dir = self.output_dir / "combined" / name / cell
 
-            pooled = _combined_sets(members, how)
+            pooled = _combined_sets(members, how, self.base_dir)
             ranges = parameter_ranges(project.parameters, pooled.parameter_names)
             pooled = ParameterEnsemble(pooled.table, ranges=ranges)
             limit = keep
@@ -940,10 +940,11 @@ def _run_signature(config: dict) -> str:
     return json.dumps(relevant, sort_keys=True, default=str)
 
 
-def _combined_sets(members: list, how: str) -> Any:
+def _combined_sets(members: list, how: str, base_dir: Path) -> Any:
     """The parameter sets of the jobs of one cell, with their scores.
 
-    ``source`` records the job each set comes from.
+    ``source`` records the job each set comes from. A relative path in a record
+    is relative to the study folder (``base_dir``).
     """
     from hydrobricks.ensemble import ParameterEnsemble
 
@@ -963,7 +964,8 @@ def _combined_sets(members: list, how: str) -> Any:
             )
             continue
         info = record.get("ensemble")
-        if not info or not Path(info["file"]).is_file():
+        file = Path(base_dir) / info["file"] if info else None
+        if file is None or not file.is_file():
             raise ConfigurationError(
                 f"Job '{job.id}' retained no parameter sets to pool: give the "
                 "jobs an 'ensemble' section that selects sets (e.g. keep: 10), "
@@ -972,7 +974,7 @@ def _combined_sets(members: list, how: str) -> Any:
                 item_value=how,
                 reason="No retained sets",
             )
-        table = ParameterEnsemble.from_csv(info["file"]).table.copy()
+        table = ParameterEnsemble.from_csv(file).table.copy()
         table["source"] = job.id
         frames.append(table)
     table = pd.concat(frames, ignore_index=True).drop(

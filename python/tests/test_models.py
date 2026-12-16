@@ -876,17 +876,16 @@ def test_snow_redistribution_frey_closes_water_balance(kind, liquid_water):
 
     # A slope property is required by the redistribution process.
     n = len(hydro_units.get_ids())
-    hydro_units.add_property(("slope", "degrees"), np.full(n, 30.0))
+    hydro_units.add_property("slope", np.full(n, 30.0), "degrees")
     hydro_units.populate_bounded_instance()
 
     # A downslope connectivity chain (each band drains to the next lower one) so the
     # redistribution is actually active. Added after populate_bounded_instance, which
     # clears the settings.
-    df = hydro_units.hydro_units
-    order = sorted(
-        range(n), key=lambda i: float(df[("elevation", "m")].iloc[i]), reverse=True
-    )
-    ids = [int(df[("id", "-")].iloc[i]) for i in order]
+    elevations = hydro_units.get("elevation")
+    unit_ids = hydro_units.get("id")
+    order = sorted(range(n), key=lambda i: float(elevations[i]), reverse=True)
+    ids = [int(unit_ids[i]) for i in order]
     for upper, lower in zip(ids[:-1], ids[1:]):
         hydro_units.settings.add_lateral_connection(upper, lower, 1.0)
 

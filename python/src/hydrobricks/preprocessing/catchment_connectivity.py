@@ -107,7 +107,7 @@ class CatchmentConnectivity:
         flow_dir = grid.flowdir(inflated_dem, routing="d8", nodata_out=np.int64(0))
 
         # Check that the hydro units are defined
-        if len(self.catchment.hydro_units.hydro_units) == 0:
+        if self.catchment.hydro_units.get_hydro_unit_count() == 0:
             raise ConfigurationError(
                 "No hydro units defined in the catchment. "
                 "Please define the hydro units before calculating the connectivity.",
@@ -115,7 +115,7 @@ class CatchmentConnectivity:
             )
 
         # Create a dataframe with the hydro units IDs and a column of empty dictionaries
-        df = self.catchment.hydro_units.hydro_units[[("id", "-")]].copy()
+        df = self.catchment.hydro_units.to_dataframe(with_units=True)[[("id", "-")]]
         df[("connectivity", "-")] = [{} for _ in range(len(df))]
 
         # Loop over every hydro unit id and compute the flow accumulation
@@ -355,9 +355,9 @@ class CatchmentConnectivity:
             )
 
         # Add the connectivity to the hydro units
-        self.catchment.hydro_units.hydro_units[("connectivity", "-")] = df[
-            ("connectivity", "-")
-        ]
+        self.catchment.hydro_units.add_property(
+            "connectivity", df[("connectivity", "-")].to_numpy(), "-"
+        )
 
         return df
 

@@ -113,8 +113,8 @@ class ActionLandCoverChange(Action):
         if match_with == "id":
             # Check that the first column contains hydro unit ids
             col_1 = file_content.iloc[:, 0]
-            id_min = hydro_units.hydro_units[("id", "-")].min()
-            id_max = hydro_units.hydro_units[("id", "-")].max()
+            id_min = hydro_units.get("id").min()
+            id_max = hydro_units.get("id").max()
             if col_1.min() < id_min or col_1.max() > id_max:
                 raise DataError(
                     "The first column of the file does not contain the hydro unit ids.",
@@ -527,7 +527,7 @@ class ActionLandCoverChange(Action):
                 glaciers_debris, nodata=0, all_touched=all_touched
             )
 
-        unit_ids = catchment.hydro_units.hydro_units[("id", "-")].values
+        unit_ids = catchment.hydro_units.get("id")
 
         glacier_area = np.zeros(len(unit_ids))
         bare_ice_area = np.zeros(len(unit_ids))
@@ -658,7 +658,7 @@ class ActionLandCoverChange(Action):
         """
         changes_df = pd.DataFrame(index=range(n_unit_ids))
         changes_df.insert(loc=0, column="hydro_unit", value=0)
-        ids = hydro_units.hydro_units[("id", "-")].values.squeeze()
+        ids = hydro_units.get("id")
         changes_df.loc[:, "hydro_unit"] = ids
         return changes_df
 
@@ -764,12 +764,12 @@ class ActionLandCoverChange(Action):
         This method modifies file_content in place, adding the matched hydro unit ID
         to the 'hydro_unit' column.
         """
-        hu_df = hydro_units.hydro_units
+        unit_ids = hydro_units.get("id")
+        elevation_values = hydro_units.get("elevation").astype(np.int64)
         for row, change in file_content.iterrows():
             if match_with == "elevation":
-                elevation_values = hu_df[("elevation", "m")].to_numpy(dtype=np.int64)
                 value = int(change.iloc[1])
-                idx_id = hu_df.index[elevation_values == value].to_list()[0]
+                idx_id = np.flatnonzero(elevation_values == value)[0]
             else:
                 raise ConfigurationError(
                     f'No option "{match_with}" for "match_with".',
@@ -777,7 +777,7 @@ class ActionLandCoverChange(Action):
                     item_value=match_with,
                     reason="Invalid option",
                 )
-            file_content.at[row, "hydro_unit"] = hu_df.at[idx_id, ("id", "-")]
+            file_content.at[row, "hydro_unit"] = unit_ids[idx_id]
 
     @staticmethod
     def _remove_rows_with_no_changes(file_content: pd.DataFrame) -> None:

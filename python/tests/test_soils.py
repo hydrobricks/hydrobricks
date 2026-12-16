@@ -141,11 +141,10 @@ def test_extract_soil_properties_units():
         k_classes = _write_raster(tmp_dir / "k.tif", np.float32(3))
 
         catchment.extract_soil_properties(conductivity=k_values)
-        assert catchment.hydro_units.hydro_units["conductivity"].columns[0] == "mm/h"
+        assert catchment.hydro_units.get_unit("conductivity") == "mm/h"
 
         catchment.extract_soil_properties(
             conductivity=k_classes, reclassify="swiss_soil_suitability"
         )
-        units = catchment.hydro_units.hydro_units
-        assert units["conductivity"].columns[0] == "-"
-        assert np.all(units["conductivity"].values == pytest.approx(0.5))
+        assert catchment.hydro_units.get_unit("conductivity") == "-"
+        assert np.all(catchment.hydro_units.get("conductivity") == pytest.approx(0.5))

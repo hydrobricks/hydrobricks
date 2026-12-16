@@ -2957,11 +2957,9 @@ def _apply_prevah_tables(
 
     awc = depth = None
     if spec["available_water_content"] is not None:
-        awc = hydro_units.hydro_units[spec["available_water_content"]].to_numpy()
-        awc = awc.astype(float).ravel()
+        awc = hydro_units.get(spec["available_water_content"]).astype(float)
     if spec["soil_depth"] is not None:
-        depth = hydro_units.hydro_units[spec["soil_depth"]].to_numpy()
-        depth = depth.astype(float).ravel()
+        depth = hydro_units.get(spec["soil_depth"]).astype(float)
 
     soil_covers = []
     for name, cover_type in zip(model.land_cover_names, model.land_cover_types):

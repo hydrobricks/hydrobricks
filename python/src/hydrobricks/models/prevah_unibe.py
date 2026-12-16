@@ -804,7 +804,7 @@ class PrevahUniBE(Model):
 
         names = [f"fc{suffix}_{month:02d}" for month in range(1, 13)]
         for month, name in enumerate(names):
-            hydro_units.add_property((name, "mm"), table[:, month])
+            hydro_units.add_property(name, table[:, month], "mm")
         parameters.set_spatial_monthly(f"fc{suffix}", names)
         # The scalar value is the fallback of the units lacking the properties, and
         # must be defined: without one given, the mean of the table.
@@ -959,13 +959,13 @@ class PrevahUniBE(Model):
 
         names = [f"perc_const_{month:02d}" for month in range(1, 13)]
         for month, name in enumerate(names):
-            hydro_units.add_property((name, "-"), table[:, month])
+            hydro_units.add_property(name, table[:, month], "-")
         parameters.set_spatial_monthly("perc_const", names)
 
         if conductivity is not None:
-            areas = hydro_units.hydro_units["area"].to_numpy().flatten()
+            areas = hydro_units.get("area")
             factor = self.conductivity_factor(conductivity, areas)
-            hydro_units.add_property(("kwper", "-"), factor)
+            hydro_units.add_property("kwper", factor, "-")
             parameters.set_spatial("kwper", "kwper")
             names.append("kwper")
 
@@ -1122,7 +1122,7 @@ class PrevahUniBE(Model):
         table = np.array([PREVAH_COVER_ALBEDO[name] for name in cover_classes])
         names = [f"albedo_land_{month:02d}" for month in range(1, 13)]
         for month, name in enumerate(names):
-            hydro_units.add_property((name, "-"), table[:, month])
+            hydro_units.add_property(name, table[:, month], "-")
         parameters.set_spatial_monthly("albedo_land", names)
 
         return names

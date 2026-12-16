@@ -180,9 +180,9 @@ def test_set_monthly_values_rejects_a_spatial_monthly_parameter():
 def _hydro_units_with(properties):
     """Two hydro units carrying the given per-unit properties."""
     hydro_units = hb.HydroUnits()
-    hydro_units.add_property(("area", "m2"), np.array([1e6, 1e6]), set_first=True)
+    hydro_units.add_property("area", np.array([1e6, 1e6]), "m2", set_first=True)
     for name, values in properties.items():
-        hydro_units.add_property((name, "mm"), np.array(values, dtype=float))
+        hydro_units.add_property(name, np.array(values, dtype=float), "mm")
     return hydro_units
 
 

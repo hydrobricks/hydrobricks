@@ -525,7 +525,7 @@ class Forcing:
         -------
         One header per hydro unit.
         """
-        if columns_are not in self.hydro_units.columns.get_level_values(0):
+        if columns_are not in self.hydro_units.columns:
             raise ForcingError(
                 f'The hydro units carry no "{columns_are}" column to match the file '
                 f"columns against.",
@@ -1019,7 +1019,7 @@ class Forcing:
         with Dataset(path, "r", "NETCDF4") as nc:
             # Check that hydro units are the same
             hydro_units_nc = nc.variables["id"][:]
-            hydro_units_def = self.hydro_units[("id", "-")].values
+            hydro_units_def = self.hydro_units["id"].to_numpy()
             if not np.array_equal(hydro_units_nc, hydro_units_def):
                 raise DataError(
                     "The hydrological units in the netCDF file are not "
@@ -1067,7 +1067,7 @@ class Forcing:
         """
         idx = self.data2D.data_name.index(self.Variable.P)
         data = self.data2D.data[idx].sum(axis=0)
-        areas = self.hydro_units[("area", "m2")]
+        areas = self.hydro_units["area"]
         tot_precip = data * areas.values / areas.sum()
         return tot_precip.sum()
 
@@ -1381,7 +1381,7 @@ class Forcing:
         # Apply methods
         for i_unit, (_, unit) in enumerate(hydro_units.iterrows()):
 
-            elevation = unit["elevation"].values
+            elevation = unit["elevation"]
 
             if method == "constant":
                 unit_values[:, i_unit] = data_raw
@@ -1674,9 +1674,9 @@ class Forcing:
         pet = np.zeros((len(self.data2D.time), len(self.hydro_units)))
         for i_unit, (_, unit) in enumerate(self.hydro_units.iterrows()):
             if use_unit_elevation:
-                pyet_args["elevation"] = unit["elevation"].values
+                pyet_args["elevation"] = unit["elevation"]
             if use_unit_latitude:
-                pyet_args["lat"] = unit["latitude"].values * TO_RAD
+                pyet_args["lat"] = unit["latitude"] * TO_RAD
             pyet_args = self._set_pyet_variables_data(pyet_args, use, i_unit)
             pet[:, i_unit] = self._compute_pet(method, pyet_args, daylight_offset)
 

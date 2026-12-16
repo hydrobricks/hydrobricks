@@ -12,10 +12,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Ensemble coverage: the interval score (Gneiting and Raftery, 2007), absolute and relative to the mean observed discharge, to rank bands by width and misses together; the nominal share of the envelope of n sets (`lower=0, upper=1`) is `(n-1)/(n+1)` instead of 1. `hydrobricks study assess --ensemble` prints the relative interval score.
 - `Study.combine_ensembles(across=..., how='best'|'pooled')` and `hydrobricks study combine`: one ensemble per matrix cell out of the parameter sets the jobs of a dimension retained (e.g. the best set of each calibration seed, or the best sets pooled over the seeds), or within each job (`across=None`), with no further calibration.
 - Parameter scales: each parameter spec declares the space it is sampled and calibrated in (`ParamSpec.scale`: `linear`, `log` or `asinh`), by one rule: a positive range spanning two orders of magnitude or more is on a log scale. `ParameterSet.set_scale()` / `get_scale()`, and `calibration.scale` in project files (e.g. `{k_slow_1: linear}`) to override it.
+- `hydrobricks.Parameter`: the parameters of a `ParameterSet` as dataclass objects. `ParameterSet.get_parameter(name)` returns one by name or alias, iterating over a set yields them, and `ParameterSet.to_dataframe()` gives them as a table.
+- `HydroUnits.get(name)`, `get_unit(name)`, `get_units()`, `remove_property(name)` and `to_dataframe(with_units=...)`, and a `units` argument to build hydro units from a DataFrame with plain column names.
 
 ### Changed
 
 - The reservoir response factors, the brick capacities (Socont `A`, HBV `fc`, PREVAH `fc`), the channel width and reference discharge, `reference_swe` and `rho_scale` are now sampled on a log scale in every model, as Socont `k_slow`/`beta` and the GR4J stores already were. Monte Carlo and LHS runs of HBV-96, PREVAH and the Socont `A` therefore draw different sets than before. Lowering a log-scaled minimum to 0 now needs `calibration.scale: {name: linear}`.
+- `ParameterSet` no longer stores its parameters in a pandas DataFrame, which makes looking a parameter up and setting values about 900 times faster (`set_values` of 6 Socont parameters: 12.6 ms to 0.014 ms). `ParameterSet.parameters` is now a read-only DataFrame snapshot, `get_model_parameters()` returns a list of `Parameter` objects and `set_random_values()` a dict.
+- A single alias given as a string (`aliases="dd"`) is one alias; it used to be split into one alias per character.
+- `HydroUnits` stores its table with one column per property and the units apart, instead of (property, unit) columns. `hydro_units.hydro_units` is now a read-only copy with plain column names (use `get()`/`get_unit()`, or `to_dataframe(with_units=True)` for the former layout). The CSV files keep their two header rows.
+- `HydroUnits.add_property(name, values, unit)`: the name and the unit are given apart (the `(name, unit)` pair is deprecated), and an existing property is replaced instead of duplicated.
+- The known hydro unit properties are converted to a standard unit when they are added: area in m2, elevations in m, slope, aspect and coordinates in degrees. An elevation in km now works; a unit that cannot be converted to the standard one is rejected.
 
 ### Fixed
 

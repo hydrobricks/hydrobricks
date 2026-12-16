@@ -124,7 +124,7 @@ def test_elevation_bands_equal_intervalss():
     catchment.extract_dem(SITTER_DEM)
     catchment.create_elevation_bands(method="equal_intervals", distance=50)
     area_sum = catchment.hydro_units.hydro_units["area"].sum()
-    assert 74430000 < area_sum.iloc[0] < 74450000
+    assert 74430000 < area_sum < 74450000
 
 
 def test_elevation_bands_quantiles():
@@ -134,7 +134,7 @@ def test_elevation_bands_quantiles():
     catchment.extract_dem(SITTER_DEM)
     catchment.create_elevation_bands(method="quantiles", number=25)
     area_sum = catchment.hydro_units.hydro_units["area"].sum()
-    assert 74430000 < area_sum.iloc[0] < 74450000
+    assert 74430000 < area_sum < 74450000
 
 
 def test_elevation_bands_quantiles_gives_the_number_of_bands():
@@ -266,10 +266,10 @@ def test_discretize_by_aspect_eight_classes():
     }
     aspect = catchment.topography.aspect
     for _, row in units.iterrows():
-        aspect_class = row["aspect_class"].values[0]
+        aspect_class = row["aspect_class"]
         if aspect_class == "FLAT":
             continue
-        aspects = aspect[catchment.map_unit_ids == int(row["id"].values[0])]
+        aspects = aspect[catchment.map_unit_ids == int(row["id"])]
         # Angular distance to the sector centre, wrapped to [-180, 180].
         offset = (aspects - centres[aspect_class] + 180) % 360 - 180
         assert np.all(np.abs(offset) <= 22.5)
@@ -569,7 +569,7 @@ def _count_patches(map_unit_ids, unit_id, connectivity=8) -> int:
 
 
 def _patches_per_unit(catchment, connectivity=8) -> list[int]:
-    ids = catchment.hydro_units.hydro_units["id"].values[:, 0]
+    ids = catchment.hydro_units.hydro_units["id"].values
     return [_count_patches(catchment.map_unit_ids, i, connectivity) for i in ids]
 
 
@@ -590,7 +590,7 @@ def test_split_discontinuous_units():
     catchment = _discretize_sitter(split_discontinuous=True)
 
     units = catchment.hydro_units.hydro_units
-    ids = units["id"].values[:, 0]
+    ids = units["id"].values
 
     # Every unit is now a single connected patch.
     assert max(_patches_per_unit(catchment)) == 1
@@ -601,8 +601,8 @@ def test_split_discontinuous_units():
     assert catchment.map_unit_ids.dtype == np.uint16
 
     # No area is lost nor duplicated.
-    assert catchment.hydro_units.hydro_units["area"].sum().iloc[0] == pytest.approx(
-        reference.hydro_units.hydro_units["area"].sum().iloc[0]
+    assert catchment.hydro_units.hydro_units["area"].sum() == pytest.approx(
+        reference.hydro_units.hydro_units["area"].sum()
     )
 
 
@@ -618,18 +618,18 @@ def test_split_discontinuous_preserves_criteria_columns():
     slope = catchment.topography.slope
 
     for _, row in units.iterrows():
-        unit_id = int(row["id"].values[0])
+        unit_id = int(row["id"])
         mask = catchment.map_unit_ids == unit_id
         elevations = catchment.dem_data[mask]
 
         # The criteria values must follow the units through the split.
-        assert elevations.min() >= row["elevation_min"].values[0]
-        assert elevations.max() < row["elevation_max"].values[0]
-        assert row["elevation_min"].values[0] <= row["elevation_mean"].values[0]
-        assert row["elevation_mean"].values[0] <= row["elevation_max"].values[0]
+        assert elevations.min() >= row["elevation_min"]
+        assert elevations.max() < row["elevation_max"]
+        assert row["elevation_min"] <= row["elevation_mean"]
+        assert row["elevation_mean"] <= row["elevation_max"]
 
         aspects = aspect[mask]
-        aspect_class = row["aspect_class"].values[0]
+        aspect_class = row["aspect_class"]
         if aspect_class == "N":
             assert np.all((aspects >= 315) | ((aspects >= 0) & (aspects < 45)))
         elif aspect_class == "E":
@@ -658,8 +658,8 @@ def test_split_discontinuous_min_patch_area():
     assert n_ref <= n_units < n_all
 
     # The small patches are merged back, not dropped: the area is preserved.
-    assert catchment.hydro_units.hydro_units["area"].sum().iloc[0] == pytest.approx(
-        reference.hydro_units.hydro_units["area"].sum().iloc[0]
+    assert catchment.hydro_units.hydro_units["area"].sum() == pytest.approx(
+        reference.hydro_units.hydro_units["area"].sum()
     )
 
 
@@ -829,12 +829,12 @@ def test_min_unit_area_on_a_catchment():
     units = catchment.hydro_units.hydro_units
 
     assert len(units) < len(ref_units)
-    assert units["area"].min().iloc[0] >= 200000
+    assert units["area"].min() >= 200000
     # The small units are merged, not dropped: the area is preserved.
-    assert units["area"].sum().iloc[0] == pytest.approx(ref_units["area"].sum().iloc[0])
+    assert units["area"].sum() == pytest.approx(ref_units["area"].sum())
     # The ids stay dense and match the table.
     ids = np.unique(catchment.map_unit_ids)
-    assert np.array_equal(ids[ids > 0], units["id"].values[:, 0])
+    assert np.array_equal(ids[ids > 0], units["id"].values)
 
 
 def test_min_unit_area_then_split_discontinuous():

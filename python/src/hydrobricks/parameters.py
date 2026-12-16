@@ -2342,13 +2342,10 @@ class ParameterSet:
         ConfigurationError
             If a per-unit value lies outside the parameter range.
         """
-        units = getattr(hydro_units, "hydro_units", None)
-        if units is None or units.empty:
+        if hydro_units is None or hydro_units.get_hydro_unit_count() == 0:
             return
 
-        # The columns are a (property, unit) MultiIndex, but the level names depend
-        # on how the units were built, so the property level is taken by position.
-        available = set(units.columns.get_level_values(0))
+        available = set(hydro_units.get_units())
         bindings = [(index, [prop], False) for index, prop in self._spatial.items()]
         bindings += [
             (index, props, True) for index, props in self._spatial_monthly.items()
@@ -2362,7 +2359,7 @@ class ParameterSet:
             for prop in properties:
                 if prop not in available:
                     continue
-                values = np.asarray(units[prop], dtype=float).ravel()
+                values = hydro_units.get(prop).astype(float)
                 values = values[~np.isnan(values)]
                 if values.size == 0:
                     continue

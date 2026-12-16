@@ -194,13 +194,11 @@ def _run_fc(
     hu_csv.write_text("\n".join(lines) + "\n")
     hydro_units.load_from_csv(hu_csv, column_elevation="elevation", column_area="area")
     if fc_spatial is not None:
-        hydro_units.add_property(("fc", "mm"), np.array(fc_spatial, dtype=float))
+        hydro_units.add_property("fc", np.array(fc_spatial, dtype=float), "mm")
     if fc_spatial_monthly is not None:
         monthly = np.array(fc_spatial_monthly, dtype=float)  # (n_units, 12)
         for month in range(12):
-            hydro_units.add_property(
-                (_FC_MONTHLY_PROPS[month], "mm"), monthly[:, month]
-            )
+            hydro_units.add_property(_FC_MONTHLY_PROPS[month], monthly[:, month], "mm")
     forcing = _load_forcing(
         hydro_units, _meteo_csv_seasonal(tmp_path, n_days, 5.0, 1.5)
     )

@@ -131,7 +131,7 @@ def test_hydro_units_created_within_the_subbasins(tmp_path):
 
     # Every unit lies in a single subbasin, and the units carry the table.
     hydro_units = catchment.hydro_units
-    unit_ids = hydro_units.hydro_units["id"].iloc[:, 0].to_numpy()
+    unit_ids = hydro_units.hydro_units["id"].to_numpy()
     for unit_id in unit_ids:
         cells = catchment.map_subbasin_ids[catchment.map_unit_ids == unit_id]
         assert len(np.unique(cells)) == 1
@@ -147,8 +147,8 @@ def test_hydro_units_created_within_the_subbasins(tmp_path):
     reloaded.delineate_subbasins({"Appenzell": APPENZELL_GAUGE})
     reloaded.load_unit_ids_from_raster(tmp_path / "unit_ids.tif")
     reloaded.get_hydro_units_attributes()
-    column = reloaded.hydro_units.hydro_units["subbasin"].iloc[:, 0].to_numpy()
-    expected = hydro_units.hydro_units["subbasin"].iloc[:, 0].to_numpy()
+    column = reloaded.hydro_units.hydro_units["subbasin"].to_numpy()
+    expected = hydro_units.hydro_units["subbasin"].to_numpy()
     assert list(column) == list(expected)
     assert reloaded.hydro_units.get_subbasin_ids() == [1, 2]
 
@@ -466,7 +466,7 @@ def test_subbasins_before_the_hydro_units_without_flow_directions(monkeypatch):
     # The hydro units are created within the subbasins.
     catchment.create_elevation_bands(distance=200)
     hydro_units = catchment.hydro_units
-    unit_ids = hydro_units.hydro_units["id"].iloc[:, 0].to_numpy()
+    unit_ids = hydro_units.hydro_units["id"].to_numpy()
     for unit_id in unit_ids:
         cells = catchment.map_subbasin_ids[catchment.map_unit_ids == unit_id]
         assert len(np.unique(cells)) == 1

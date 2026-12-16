@@ -912,9 +912,8 @@ def _snow_to_ice_action_steps(model: Model, time: pd.DatetimeIndex) -> dict:
 
 def _elevation_by_id(model: Model) -> dict[int, float]:
     """Map hydro unit id -> elevation [m] from the model spatial structure."""
-    hu = model.spatial_structure.hydro_units
-    ids = hu[("id", "-")].to_numpy()
-    elevations = hu[("elevation", "m")].to_numpy()
+    ids = model.spatial_structure.get("id")
+    elevations = model.spatial_structure.get("elevation")
     return {int(i): float(e) for i, e in zip(ids, elevations)}
 
 

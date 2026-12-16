@@ -433,7 +433,7 @@ def test_initialize_glacier_cover_from_extent_matches_delta_h():
         reference, ice_thickness=GLACIER_ICE_THICKNESS
     )
     reference_fractions = reference.hydro_units.hydro_units[
-        ("fraction-glacier", "fraction")
+        "fraction-glacier"
     ].to_numpy()
 
     # The lightweight initializer must set the exact same per-unit glacier fractions
@@ -442,9 +442,7 @@ def test_initialize_glacier_cover_from_extent_matches_delta_h():
     hb.preprocessing.initialize_glacier_cover_from_extent(
         simple, ice_thickness=GLACIER_ICE_THICKNESS
     )
-    simple_fractions = simple.hydro_units.hydro_units[
-        ("fraction-glacier", "fraction")
-    ].to_numpy()
+    simple_fractions = simple.hydro_units.hydro_units["fraction-glacier"].to_numpy()
 
     assert simple_fractions.max() > 0  # the glacier is actually present
     assert np.allclose(reference_fractions, simple_fractions)
@@ -478,7 +476,7 @@ def test_initial_ice_thickness_covers_merged_elevation_bands():
         reference, ice_thickness=GLACIER_ICE_THICKNESS
     )
     reference_fractions = reference.hydro_units.hydro_units[
-        ("fraction-glacier", "fraction")
+        "fraction-glacier"
     ].to_numpy()
 
     catchment = build()
@@ -491,9 +489,7 @@ def test_initial_ice_thickness_covers_merged_elevation_bands():
             catchment, ice_thickness=GLACIER_ICE_THICKNESS
         )
     )
-    fractions = catchment.hydro_units.hydro_units[
-        ("fraction-glacier", "fraction")
-    ].to_numpy()
+    fractions = catchment.hydro_units.hydro_units["fraction-glacier"].to_numpy()
 
     _, mask = hb.preprocessing.glacier_cover.extract_ice_thickness_and_mask(
         catchment, GLACIER_ICE_THICKNESS
@@ -515,7 +511,7 @@ def test_initialize_glacier_cover_from_extent_from_shapefile():
     hb.preprocessing.initialize_glacier_cover_from_extent(
         catchment, glacier_outline=GLACIER_OUTLINE
     )
-    fractions = catchment.hydro_units.hydro_units[("fraction-glacier", "fraction")]
+    fractions = catchment.hydro_units.hydro_units["fraction-glacier"]
 
     assert not fractions.isnull().values.any()
     assert fractions.max() > 0

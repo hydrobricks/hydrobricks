@@ -104,8 +104,8 @@ def test_extract_land_cover_from_raster_uniform():
 
     hu = catchment.hydro_units
     assert "forest" in hu.land_cover_names  # auto-registered
-    forest = hu.hydro_units[("fraction-forest", "fraction")].to_numpy()
-    open_cover = hu.hydro_units[("fraction-open", "fraction")].to_numpy()
+    forest = hu.hydro_units["fraction-forest"].to_numpy()
+    open_cover = hu.hydro_units["fraction-open"].to_numpy()
 
     assert np.allclose(forest, 1.0, atol=1e-6)
     assert np.allclose(open_cover, 0.0, atol=1e-6)
@@ -130,9 +130,9 @@ def test_extract_land_cover_from_raster_mixed_sums_to_one():
     assert "forest" in hu.land_cover_names
     assert "glacier" in hu.land_cover_names
 
-    forest = hu.hydro_units[("fraction-forest", "fraction")].to_numpy()
-    glacier = hu.hydro_units[("fraction-glacier", "fraction")].to_numpy()
-    open_cover = hu.hydro_units[("fraction-open", "fraction")].to_numpy()
+    forest = hu.hydro_units["fraction-forest"].to_numpy()
+    glacier = hu.hydro_units["fraction-glacier"].to_numpy()
+    open_cover = hu.hydro_units["fraction-open"].to_numpy()
     total = forest + glacier + open_cover
 
     assert forest.max() > 0
@@ -155,9 +155,7 @@ def test_extract_land_cover_from_raster_user_mapping():
         # Custom class code mapped to a user-defined cover name.
         catchment.extract_land_cover_from_raster(raster, mapping={5: "forest"})
 
-    forest = catchment.hydro_units.hydro_units[
-        ("fraction-forest", "fraction")
-    ].to_numpy()
+    forest = catchment.hydro_units.hydro_units["fraction-forest"].to_numpy()
     assert np.allclose(forest, 1.0, atol=1e-6)
 
 
@@ -206,7 +204,7 @@ def test_extract_land_cover_from_shapefile_uniform():
 
     hu = catchment.hydro_units
     assert "forest" in hu.land_cover_names
-    forest = hu.hydro_units[("fraction-forest", "fraction")].to_numpy()
+    forest = hu.hydro_units["fraction-forest"].to_numpy()
     assert not np.isnan(forest).any()
     assert np.allclose(forest, 1.0, atol=1e-6)
 
@@ -224,9 +222,9 @@ def test_extract_land_cover_from_shapefile_two_classes():
         )
 
     hu = catchment.hydro_units
-    forest = hu.hydro_units[("fraction-forest", "fraction")].to_numpy()
-    glacier = hu.hydro_units[("fraction-glacier", "fraction")].to_numpy()
-    open_cover = hu.hydro_units[("fraction-open", "fraction")].to_numpy()
+    forest = hu.hydro_units["fraction-forest"].to_numpy()
+    glacier = hu.hydro_units["fraction-glacier"].to_numpy()
+    open_cover = hu.hydro_units["fraction-open"].to_numpy()
     total = forest + glacier + open_cover
 
     assert forest.max() > 0
@@ -258,7 +256,7 @@ def test_discretize_by_sub_catchments():
         hu = catchment.hydro_units
         assert hu.has("sub_catchment")
 
-        sub_values = set(hu.hydro_units[("sub_catchment", "-")].to_numpy().tolist())
+        sub_values = set(hu.hydro_units["sub_catchment"].to_numpy().tolist())
         assert sub_values == {"1", "2"}
 
         # Splitting by sub-catchments produces more units than elevation alone.
@@ -369,9 +367,7 @@ def test_land_cover_lazy_property_raster():
         )
         catchment.land_cover.extract_from_raster(raster, dataset="esa_worldcover")
 
-    forest = catchment.hydro_units.hydro_units[
-        ("fraction-forest", "fraction")
-    ].to_numpy()
+    forest = catchment.hydro_units.hydro_units["fraction-forest"].to_numpy()
     assert np.allclose(forest, 1.0, atol=1e-6)
 
 
@@ -387,7 +383,5 @@ def test_land_cover_lazy_property_shapefile():
             shp, class_field="lc", dataset="esa_worldcover"
         )
 
-    forest = catchment.hydro_units.hydro_units[
-        ("fraction-forest", "fraction")
-    ].to_numpy()
+    forest = catchment.hydro_units.hydro_units["fraction-forest"].to_numpy()
     assert np.allclose(forest, 1.0, atol=1e-6)

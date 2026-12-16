@@ -583,12 +583,12 @@ class CatchmentDiscretization:
         self.catchment.map_unit_ids = self.map_unit_ids.astype(rasterio.uint16)
 
         if res_elevation:
-            self.catchment.hydro_units.add_property(("elevation", "m"), res_elevation)
+            self.catchment.hydro_units.add_property("elevation", res_elevation, "m")
             self.catchment.hydro_units.add_property(
-                ("elevation_min", "m"), res_elevation_min
+                "elevation_min", res_elevation_min, "m"
             )
             self.catchment.hydro_units.add_property(
-                ("elevation_max", "m"), res_elevation_max
+                "elevation_max", res_elevation_max, "m"
             )
 
         # Only the band bounds are stored here: the mean slope of every unit is
@@ -596,37 +596,31 @@ class CatchmentDiscretization:
         # processes, e.g. the snow redistribution, need it whether or not the
         # discretization used the slope).
         if res_slope:
-            self.catchment.hydro_units.add_property(("slope_min", "deg"), res_slope_min)
-            self.catchment.hydro_units.add_property(("slope_max", "deg"), res_slope_max)
+            self.catchment.hydro_units.add_property("slope_min", res_slope_min, "deg")
+            self.catchment.hydro_units.add_property("slope_max", res_slope_max, "deg")
 
         if res_aspect_class:
             self.catchment.hydro_units.add_property(
-                ("aspect_class", "-"), res_aspect_class
+                "aspect_class", res_aspect_class, "-"
             )
 
         if res_radiation:
+            self.catchment.hydro_units.add_property("radiation", res_radiation, "W/m2")
             self.catchment.hydro_units.add_property(
-                ("radiation", "W/m2"), res_radiation
+                "radiation_min", res_radiation_min, "W/m2"
             )
             self.catchment.hydro_units.add_property(
-                ("radiation_min", "W/m2"), res_radiation_min
-            )
-            self.catchment.hydro_units.add_property(
-                ("radiation_max", "W/m2"), res_radiation_max
+                "radiation_max", res_radiation_max, "W/m2"
             )
 
         if res_sub_catchment:
             self.catchment.hydro_units.add_property(
-                ("sub_catchment", "-"), res_sub_catchment
+                "sub_catchment", res_sub_catchment, "-"
             )
 
         if res_subbasin:
             hydro_units = self.catchment.hydro_units
-            column = (hydro_units.SUBBASIN_COLUMN, "-")
-            if hydro_units.has(hydro_units.SUBBASIN_COLUMN):
-                hydro_units.hydro_units[column] = res_subbasin
-            else:
-                hydro_units.add_property(column, res_subbasin)
+            hydro_units.add_property(hydro_units.SUBBASIN_COLUMN, res_subbasin, "-")
             if self.catchment.network.table is not None:
                 hydro_units.set_subbasins(self.catchment.network.table)
 

@@ -66,6 +66,7 @@ import pandas as pd
 
 from hydrobricks._exceptions import ConfigurationError, DataError
 from hydrobricks._utils import run_model_once
+from hydrobricks.parameters import _copy_value
 from hydrobricks.trainer import _WORST_PENALTY
 
 if TYPE_CHECKING:
@@ -109,9 +110,8 @@ def parameter_ranges(
     for name in names:
         if not parameters.has(str(name)):
             continue
-        index = parameters._get_parameter_index(str(name))
-        low = parameters.parameters.loc[index, "min"]
-        high = parameters.parameters.loc[index, "max"]
+        param = parameters.get_parameter(str(name))
+        low, high = param.min, param.max
         if low is None or high is None or isinstance(low, list):
             continue
         ranges[str(name)] = (float(low), float(high))
@@ -422,8 +422,7 @@ class ParameterEnsemble:
         """
         if names is None:
             names = parameters.allow_changing or [
-                str(row["name"])
-                for _, row in parameters.get_model_parameters().iterrows()
+                str(param.name) for param in parameters.get_model_parameters()
             ]
         values = {}
         for name in names:
@@ -741,9 +740,8 @@ class ParameterEnsemble:
             )
 
         for name in self._parameters:
-            index = parameters._get_parameter_index(name)
-            low = parameters.parameters.loc[index, "min"]
-            high = parameters.parameters.loc[index, "max"]
+            param = parameters.get_parameter(name)
+            low, high = param.min, param.max
             if isinstance(low, list) or isinstance(high, list):
                 errors.append(
                     f"{where}.{name}: this parameter holds one value per month; "
@@ -1292,7 +1290,7 @@ def run_ensemble(
 
     # The caller's values are restored at the end: the ensemble is an analysis,
     # not a change of the project's parameters.
-    saved = parameters.parameters["value"].copy()
+    saved = [_copy_value(param.value) for param in parameters]
     saved_allow_changing = list(parameters.allow_changing)
 
     bundles = [_Bundle(model, parameters, forcing)]
@@ -1321,7 +1319,8 @@ def run_ensemble(
         else:
             results = _run_threaded(bundles, jobs, context, on_done)
     finally:
-        parameters.parameters["value"] = saved
+        for param, value in zip(parameters, saved):
+            param.value = value
         parameters.allow_changing = saved_allow_changing
 
     return _assemble(ensemble, jobs, results)
@@ -1483,8 +1482,8 @@ class _Bundle:
                 item_name="setup_factory",
                 reason="Invalid factory return value",
             )
-        names = list(reference.parameters["name"])
-        if list(parameters.parameters["name"]) != names:
+        names = [param.full_name for param in reference]
+        if [param.full_name for param in parameters] != names:
             raise ConfigurationError(
                 "The parameter set built by setup_factory does not hold the same "
                 "parameters as the one given to run_ensemble; the factory must "
@@ -1492,9 +1491,8 @@ class _Bundle:
                 item_name="setup_factory",
                 reason="Mismatching parameter sets",
             )
-        parameters.parameters["value"] = (
-            reference.parameters["value"].copy().set_axis(parameters.parameters.index)
-        )
+        for param, ref in zip(parameters, reference):
+            param.value = _copy_value(ref.value)
         return cls(model, parameters, forcing)
 
     def prepare(self, forcing_parameters: list[str]) -> None:

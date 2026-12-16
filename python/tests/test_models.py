@@ -265,8 +265,8 @@ def test_socont_default_soil_et_is_hbv_with_its_own_lp_range():
     assert socont.options["soil_et_process"] == "et:hbv"
     parameters = socont.generate_parameters()
     assert parameters.get("lp") == pytest.approx(0.5)
-    row = parameters.parameters[parameters.parameters["name"] == "lp"].iloc[0]
-    assert (row["min"], row["max"]) == (0.1, 1.0)
+    lp = parameters.get_parameter("lp")
+    assert (lp.min, lp.max) == (0.1, 1.0)
 
 
 def test_socont_soil_layers_are_not_ordered():
@@ -278,8 +278,8 @@ def test_socont_soil_layers_are_not_ordered():
 
 def test_socont_beta_is_calibrated_in_log_space():
     parameters = models.Socont().generate_parameters()
-    row = parameters.parameters.loc[parameters._get_parameter_index("beta")]
-    assert (row["min"], row["max"]) == (100, 100000)
+    beta = parameters.get_parameter("beta")
+    assert (beta.min, beta.max) == (100, 100000)
     parameters.allow_changing = ["beta"]
     (spotpy_beta,) = parameters.get_for_spotpy()
     assert spotpy_beta.minbound == pytest.approx(np.log(100), rel=1e-3)
@@ -405,10 +405,10 @@ def test_socont_power_law_percolation_parameters():
     assert parameters.has("percol_max")
     assert not parameters.has("percol")
     assert parameters.get("percol_exp") == pytest.approx(1.0)
-    rows = parameters.parameters.set_index("name")
-    assert (rows.at["exponent", "min"], rows.at["exponent", "max"]) == (0.5, 5)
-    assert not rows.at["exponent", "mandatory"]
-    assert rows.at["percolation_rate", "mandatory"]
+    by_name = {param.name: param for param in parameters}
+    assert (by_name["exponent"].min, by_name["exponent"].max) == (0.5, 5)
+    assert not by_name["exponent"].mandatory
+    assert by_name["percolation_rate"].mandatory
 
 
 def test_socont_unknown_percolation_raises():
@@ -487,7 +487,7 @@ def test_socont_routing_parameters():
         for process in brick["processes"].values()
     )
     parameters = socont.generate_parameters()
-    assert "maxbas" in parameters.parameters["aliases"].sum()
+    assert any("maxbas" in param.aliases for param in parameters)
 
 
 def test_socont_unknown_routing_raises():
@@ -782,16 +782,14 @@ def test_snow_redistribution_frey_registers_parameters(kind):
     # return in the snow parameter generation used to skip them entirely).
     socont = models.Socont(snow_redistribution=kind)
     parameters = socont.generate_parameters()
-    names = set(parameters.parameters["name"])
+    names = {param.name for param in parameters}
     assert "snow_holding_capacity" in names
     assert "correction" in names
     assert "rho_max" in names
 
     # The holding capacity is registered per land cover snowpack (not globally).
-    hv_rows = parameters.parameters[
-        parameters.parameters["name"] == "snow_holding_capacity"
-    ]
-    assert all("snowpack" in c for c in hv_rows["component"])
+    hv_params = [p for p in parameters if p.name == "snow_holding_capacity"]
+    assert all("snowpack" in param.component for param in hv_params)
 
 
 @pytest.mark.parametrize(

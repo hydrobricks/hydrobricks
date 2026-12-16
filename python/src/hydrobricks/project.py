@@ -280,7 +280,7 @@ from hydrobricks.evaluation.discharge import DischargeObservations
 from hydrobricks.forcing import Forcing
 from hydrobricks.hydro_units import HydroUnits
 from hydrobricks.models.model import Model
-from hydrobricks.parameters import ParameterSet
+from hydrobricks.parameters import Parameter, ParameterSet
 from hydrobricks.periods import Period, Periods
 
 logger = logging.getLogger(__name__)
@@ -456,10 +456,10 @@ class Project:
         """
         if not self.parameters.is_valid():
             missing = []
-            for _, row in self.parameters.parameters.iterrows():
-                if row["value"] is not None:
+            for param in self.parameters:
+                if param.value is not None:
                     continue
-                missing.append(f"{_parameter_label(row)} {_parameter_range(row)}")
+                missing.append(f"{_parameter_label(param)} {_parameter_range(param)}")
             raise ConfigurationError(
                 "Some parameters have no value; add them to the 'parameters' "
                 "section of the project file or set them on project.parameters "
@@ -3135,18 +3135,17 @@ def _validate_network_checks(cfg: dict, errors: list[str]) -> None:
             )
 
 
-def _parameter_label(row: pd.Series) -> str:
-    aliases = row["aliases"]
-    if aliases:
-        return aliases[0]
-    component = row["component"]
+def _parameter_label(param: Parameter) -> str:
+    if param.aliases:
+        return param.aliases[0]
+    component = param.component
     if isinstance(component, list):
         component = "/".join(component)
-    return f"{component}:{row['name']}"
+    return f"{component}:{param.name}"
 
 
-def _parameter_range(row: pd.Series) -> str:
-    return f"[{row['min']}..{row['max']}]"
+def _parameter_range(param: Parameter) -> str:
+    return f"[{param.min}..{param.max}]"
 
 
 def _check_parameter_names(
@@ -3157,11 +3156,10 @@ def _check_parameter_names(
 ) -> None:
     known: set[str] = set()
     labels = []
-    for _, row in parameter_set.get_model_parameters().iterrows():
-        known.add(f"{row['component']}:{row['name']}")
-        for alias in row["aliases"] or []:
-            known.add(alias)
-        labels.append(f"{_parameter_label(row)} {_parameter_range(row)}")
+    for param in parameter_set.get_model_parameters():
+        known.add(f"{param.component}:{param.name}")
+        known.update(param.aliases)
+        labels.append(f"{_parameter_label(param)} {_parameter_range(param)}")
     for name in values:
         if not parameter_set.has(name):
             errors.append(

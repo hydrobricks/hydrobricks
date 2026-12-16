@@ -660,7 +660,8 @@ def test_gr_lumped_runoff_keeps_glaciers_on_the_units():
 def test_gr_without_glacier_is_unchanged():
     model = models.GR4J(snow_melt_process="melt:degree_day")
     assert not any(key.startswith("glacier") for key in model.structure)
-    assert "k_ice" not in model.generate_parameters().get_model_parameters().to_string()
+    parameters = model.generate_parameters().get_model_parameters()
+    assert not any("k_ice" in param.aliases for param in parameters)
 
 
 def test_gr4j_snow_water_retention_closes_water_balance(tmp_path):

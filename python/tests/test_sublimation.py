@@ -39,7 +39,7 @@ def test_sublimation_registers_parameters(kind, expected_params):
     parameter_set._generate_process_parameters(
         "ground_snowpack", {"processes": {"sublimation": {"kind": kind}}}
     )
-    names = set(parameter_set.parameters["name"])
+    names = {param.name for param in parameter_set}
     for param in expected_params:
         assert param in names
 
@@ -50,7 +50,7 @@ def test_socont_creation_with_sublimation(kind, _):
     # sublimation process on the snowpacks.
     socont = models.Socont(snow_sublimation_process=kind)
     parameters = socont.generate_parameters()
-    names = set(parameters.parameters["name"])
+    names = {param.name for param in parameters}
     expected = dict(SUBLIMATION_KINDS_AND_PARAMS)[kind]
     for param in expected:
         assert param in names

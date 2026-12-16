@@ -1849,10 +1849,9 @@ class Model(ABC):
         RuntimeError
             If setting parameter values fails.
         """
-        model_params = parameters.get_model_parameters()
-        for _, param in model_params.iterrows():
+        for param in parameters.get_model_parameters():
             if not self.settings.set_parameter_value(
-                param["component"], param["name"], param["value"]
+                param.component, param.name, param.value
             ):
                 raise ModelError("Failed setting parameter values.")
         # Push any monthly-varying values (e.g. monthly canopy capacity) so their

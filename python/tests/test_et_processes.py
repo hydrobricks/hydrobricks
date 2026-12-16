@@ -14,12 +14,12 @@ def _register_et(kind: str) -> hb.ParameterSet:
 def test_et_linear_is_recognised_and_parameter_free():
     parameter_set = _register_et("et:linear")
     # Parameter-free reduction: nothing should be registered, but it must not raise.
-    assert "soil" not in parameter_set.parameters["component"].tolist()
+    assert "soil" not in [param.component for param in parameter_set]
 
 
 def test_et_power_law_registers_exponent():
     parameter_set = _register_et("et:power_law")
-    names = parameter_set.parameters["name"].tolist()
+    names = [param.name for param in parameter_set]
     assert "exponent" in names
 
 
@@ -33,14 +33,14 @@ def test_et_power_law_exponent_alias_does_not_clash_with_socont_beta():
     parameter_set._generate_process_parameters(
         "surface_runoff", {"processes": {"runoff": {"kind": "runoff:socont"}}}
     )
-    aliases = parameter_set.parameters["aliases"].explode().dropna().tolist()
+    aliases = [alias for param in parameter_set for alias in param.aliases]
     assert "beta" in aliases
     assert "et_beta" in aliases
 
 
 def test_et_exponential_registers_alpha():
     parameter_set = _register_et("et:exponential")
-    names = parameter_set.parameters["name"].tolist()
+    names = [param.name for param in parameter_set]
     assert "alpha" in names
 
 

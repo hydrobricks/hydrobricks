@@ -998,10 +998,11 @@ def _parameter_lines(model_name: str, options: dict) -> list[str]:
     model = _model_registry()[model_name](**options)
     parameter_set = model.generate_parameters()
     lines = []
-    for _, row in parameter_set.get_model_parameters().iterrows():
-        unit = f" {row['unit']}" if row["unit"] else ""
+    for param in parameter_set.get_model_parameters():
+        unit = f" {param.unit}" if param.unit else ""
         lines.append(
-            f"  # {_parameter_label(row)}:   " f"# range {_parameter_range(row)}{unit}"
+            f"  # {_parameter_label(param)}:   "
+            f"# range {_parameter_range(param)}{unit}"
         )
     return lines
 

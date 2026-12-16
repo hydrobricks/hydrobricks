@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import random
 from dataclasses import dataclass
 from typing import Callable, Hashable
@@ -18,9 +19,29 @@ from hydrobricks._utils import dump_config_file
 logger = logging.getLogger(__name__)
 
 
+#: The scales a parameter can be sampled and calibrated on.
+SCALES = ("linear", "log", "asinh")
+
+#: A positive range spanning at least this ratio (max / min, two orders of
+#: magnitude) is sampled on a log scale: see :class:`ParamSpec`.
+LOG_SCALE_RATIO = 100.0
+
+
 @dataclass(frozen=True)
 class ParamSpec:
-    """Static specification for a parameter."""
+    """Static specification for a parameter.
+
+    ``scale`` is the space the parameter is sampled and calibrated in:
+    ``'linear'`` (the default), ``'log'`` or ``'asinh'``. The rule, checked by the
+    tests on every spec: a parameter whose range is positive and spans at least two
+    orders of magnitude (``max / min >= LOG_SCALE_RATIO``) - rate constants,
+    capacities, conductivities - is on a log scale, so the samplers draw as many
+    values per decade instead of nearly all of them in the top one. ``'asinh'``
+    is for a parameter that changes sign over a wide range (log-like away from
+    zero, defined at zero). A model can still replace the scale with its own
+    transform (e.g. a literature formulation); a user can change it with
+    :meth:`ParameterSet.set_scale`.
+    """
 
     name: str
     unit: str | None = None
@@ -29,6 +50,7 @@ class ParamSpec:
     max: float | list[float] | None = None
     default: float | list[float] | None = None
     mandatory: bool = True
+    scale: str = "linear"
 
     def to_kwargs(self) -> dict:
         # Return a dict suitable to unpack into define_parameter (excluding component)
@@ -40,6 +62,7 @@ class ParamSpec:
             "max_val": self.max,
             "default": self.default,
             "mandatory": self.mandatory,
+            "scale": self.scale,
         }
 
 
@@ -54,10 +77,30 @@ class ParameterTransform:
     formulation when that differs from our internal implementation.
 
     Both functions must be monotonic so that range bounds map consistently.
+    ``scale`` names the kind of transform (``'log'``, ``'asinh'``), or is
+    ``'custom'`` for any other.
     """
 
     to_transformed: Callable[[float], float]  # real -> transformed
     to_real: Callable[[float], float]  # transformed -> real
+    scale: str = "custom"
+
+    @classmethod
+    def for_scale(cls, scale: str) -> ParameterTransform | None:
+        """The transform of a named scale (None for ``'linear'``)."""
+        if scale == "linear":
+            return None
+        if scale == "log":
+            return cls(math.log, math.exp, scale="log")
+        if scale == "asinh":
+            return cls(math.asinh, math.sinh, scale="asinh")
+        raise ConfigurationError(
+            f"Unknown parameter scale '{scale}'; expected one of "
+            f"{', '.join(SCALES)}.",
+            item_name="scale",
+            item_value=scale,
+            reason="Invalid scale",
+        )
 
 
 # -----------------------------------------------------------------------------
@@ -93,6 +136,7 @@ _ROUTING_CELERITY_VARIATION = [
         aliases=["channel_reference_discharge"],
         min=0.001,
         max=1000.0,
+        scale="log",
         default=1.0,
         mandatory=False,
     ),
@@ -107,6 +151,7 @@ _ROUTING_GEOMETRY = [
         aliases=["channel_width"],
         min=0.5,
         max=500.0,
+        scale="log",
         default=10.0,
         mandatory=False,
     ),
@@ -154,6 +199,7 @@ PROCESS_PARAM_SPECS: dict[str, list[ParamSpec]] = {
             aliases=[],
             min=0.0001,
             max=1,
+            scale="log",
             mandatory=True,
         )
     ],
@@ -167,6 +213,7 @@ PROCESS_PARAM_SPECS: dict[str, list[ParamSpec]] = {
             aliases=[],
             min=0.0001,
             max=1,
+            scale="log",
             mandatory=True,
         ),
         ParamSpec(
@@ -192,6 +239,7 @@ PROCESS_PARAM_SPECS: dict[str, list[ParamSpec]] = {
             aliases=[],
             min=0.0001,
             max=3,
+            scale="log",
             mandatory=True,
         ),
         ParamSpec(
@@ -345,6 +393,11 @@ PROCESS_PARAM_SPECS: dict[str, list[ParamSpec]] = {
             # The reservoir time constant scales with unit area / (beta sqrt(slope)):
             # large or flat units need a high beta to drain within the day.
             max=100000,
+            # Below ~3000 beta shapes the hydrograph; above a threshold that grows
+            # with unit area (and flatness) the reservoir empties within the day
+            # and beta no longer matters. A linear search over [100, 1e5] would
+            # spend nearly all draws on that plateau.
+            scale="log",
             mandatory=True,
         )
     ],
@@ -779,6 +832,7 @@ PROCESS_PARAM_SPECS: dict[str, list[ParamSpec]] = {
             aliases=["k_uz"],
             min=0.0001,
             max=1,
+            scale="log",
             mandatory=True,
         ),
         ParamSpec(
@@ -941,6 +995,7 @@ PROCESS_PARAM_SPECS: dict[str, list[ParamSpec]] = {
             aliases=["X3"],
             min=1,
             max=500,
+            scale="log",
             default=90.0,
             mandatory=True,
         ),
@@ -971,6 +1026,7 @@ PROCESS_PARAM_SPECS: dict[str, list[ParamSpec]] = {
             aliases=["X3"],
             min=1,
             max=500,
+            scale="log",
             default=90.0,
             mandatory=True,
         ),
@@ -998,6 +1054,7 @@ PROCESS_PARAM_SPECS: dict[str, list[ParamSpec]] = {
             aliases=["X6"],
             min=0.05,
             max=20,
+            scale="log",
             default=4.0,
             mandatory=True,
         ),
@@ -1086,6 +1143,7 @@ PROCESS_PARAM_SPECS: dict[str, list[ParamSpec]] = {
             aliases=["snow_wflow_reference_swe"],
             min=100,
             max=20000,
+            scale="log",
             default=10000,
             mandatory=False,
         ),
@@ -1198,6 +1256,7 @@ PROCESS_PARAM_SPECS: dict[str, list[ParamSpec]] = {
             aliases=["snow_redist_frey_dyn_rho_scale"],
             min=0.1,
             max=10,
+            scale="log",
             default=1.2,
             mandatory=False,
         ),
@@ -1234,7 +1293,13 @@ BRICK_PARAM_SPECS: dict[str, ParamSpec] = {
     # itself through 'parameter_ranges' (see Socont), rather than every brick in
     # every model paying for one model's failure mode.
     "capacity": ParamSpec(
-        name="capacity", unit="mm", aliases=[], min=0.1, max=3000, mandatory=True
+        name="capacity",
+        unit="mm",
+        aliases=[],
+        min=0.1,
+        max=3000,
+        mandatory=True,
+        scale="log",
     ),
 }
 
@@ -1514,6 +1579,7 @@ class ParameterSet:
         max_val: float | list[float] | None = None,
         default: float | list[float] | None = None,
         mandatory: bool = True,
+        scale: str = "linear",
     ) -> None:
         """
         Define a parameter by setting its properties.
@@ -1542,6 +1608,11 @@ class ParameterSet:
         mandatory
             If the parameter needs to be defined or if it can silently use the
             default value.
+        scale
+            The space the parameter is sampled and calibrated in: 'linear', 'log'
+            or 'asinh' (see :class:`ParamSpec`). A log scale needs a positive
+            range; a list-valued or non-positive range falls back to 'linear' (a
+            spec's range overridden down to 0, e.g. the canopy capacity).
         """
         value = None
         if not mandatory and default is not None:
@@ -1549,6 +1620,9 @@ class ParameterSet:
 
         self._check_aliases_uniqueness(aliases)
         self._check_min_max_consistency(min_val, max_val)
+        transform = ParameterTransform.for_scale(scale)
+        if transform is not None and not self._scale_fits(scale, min_val):
+            transform = None
 
         new_row = pd.Series(
             {
@@ -1562,7 +1636,7 @@ class ParameterSet:
                 "default": default,
                 "mandatory": mandatory,
                 "prior": None,
-                "transform": None,
+                "transform": transform,
             }
         )
 
@@ -1613,9 +1687,30 @@ class ParameterSet:
             New minimum value, or None to keep the current minimum.
         max_val
             New maximum value, or None to keep the current maximum.
+
+        Raises
+        ------
+        ConfigurationError
+            If the parameter is on a log scale and the new minimum is not positive
+            (change its scale first with :meth:`set_scale`).
         """
         index = self._get_parameter_index(parameter)
         if min_val is not None:
+            transform = self._get_transform(index)
+            if (
+                transform is not None
+                and transform.scale == "log"
+                and not self._scale_fits("log", min_val)
+            ):
+                raise ConfigurationError(
+                    f"The parameter '{parameter}' is calibrated on a log scale, "
+                    f"which needs a positive minimum (got {min_val}). Set its "
+                    f"scale to 'linear' first (set_scale, or 'calibration.scale' "
+                    f"in a project file).",
+                    item_name=parameter,
+                    item_value=min_val,
+                    reason="Range incompatible with the scale",
+                )
             self.parameters.loc[index, "min"] = min_val
         if max_val is not None:
             self.parameters.loc[index, "max"] = max_val
@@ -1625,6 +1720,7 @@ class ParameterSet:
         parameter: str,
         to_transformed: Callable[[float], float],
         to_real: Callable[[float], float],
+        scale: str = "custom",
     ) -> None:
         """
         Attach a transform between the real and transformed values of a parameter.
@@ -1643,6 +1739,9 @@ class ParameterSet:
             Function mapping the real value to the transformed value.
         to_real
             Function mapping the transformed value back to the real value.
+        scale
+            The kind of transform, for reporting: 'log' or 'asinh' when it is one
+            of them up to a constant (e.g. log(k / 24)), otherwise 'custom'.
 
         Raises
         ------
@@ -1659,7 +1758,66 @@ class ParameterSet:
                 reason="Unsupported parameter type",
             )
         self.parameters.at[index, "transform"] = ParameterTransform(
-            to_transformed, to_real
+            to_transformed, to_real, scale=scale
+        )
+
+    def set_scale(self, parameter: str, scale: str) -> None:
+        """
+        Set the space a parameter is sampled and calibrated in.
+
+        Replaces any transform the parameter has (its default scale, or a model's
+        own transform) by the one of the named scale.
+
+        Parameters
+        ----------
+        parameter
+            Name (or alias) of the parameter.
+        scale
+            'linear', 'log' (needs a positive minimum) or 'asinh'.
+
+        Raises
+        ------
+        ConfigurationError
+            If the scale is unknown, does not fit the parameter's range, or the
+            parameter is list-valued.
+        """
+        transform = ParameterTransform.for_scale(scale)
+        index = self._get_parameter_index(parameter)
+        if transform is None:
+            self.parameters.at[index, "transform"] = None
+            return
+        if not self._scale_fits(scale, self.parameters.loc[index, "min"]):
+            raise ConfigurationError(
+                f"A {scale} scale does not fit the range of '{parameter}' (minimum "
+                f"{self.parameters.loc[index, 'min']}).",
+                item_name=parameter,
+                item_value=scale,
+                reason="Scale incompatible with the range",
+            )
+        self.set_transform(
+            parameter, transform.to_transformed, transform.to_real, scale=scale
+        )
+
+    def get_scale(self, name: str) -> str:
+        """
+        The space a parameter is sampled and calibrated in.
+
+        Returns
+        -------
+        str
+            'linear' (no transform), 'log', 'asinh', or 'custom' for a model's
+            own transform of another kind.
+        """
+        transform = self.get_transform(name)
+        return "linear" if transform is None else transform.scale
+
+    @staticmethod
+    def _scale_fits(scale: str, min_val: float | list[float] | None) -> bool:
+        """Whether a scale can apply to a parameter of this minimum."""
+        if scale != "log":
+            return not isinstance(min_val, list)
+        return (
+            min_val is not None and not isinstance(min_val, list) and float(min_val) > 0
         )
 
     def set_prior(self, parameter: str, prior: spotpy.parameter) -> None:

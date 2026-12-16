@@ -671,7 +671,12 @@ class Study:
             coverage and the per-set scores of all the cells to
             ``results/combined_<name>_coverage.csv`` and ``..._scores.csv``.
         """
-        from hydrobricks.ensemble import SET_ID, ParameterEnsemble, parameter_ranges
+        from hydrobricks.ensemble import (
+            SET_ID,
+            ParameterEnsemble,
+            parameter_ranges,
+            parameter_transforms,
+        )
         from hydrobricks.project import load_project
 
         if across is not None and across not in self.dimensions:
@@ -726,8 +731,10 @@ class Study:
             project.output_dir = self.output_dir / "combined" / name / cell
 
             pooled = _combined_sets(members, how, self.base_dir)
-            ranges = parameter_ranges(project.parameters, pooled.parameter_names)
-            pooled = ParameterEnsemble(pooled.table, ranges=ranges)
+            names = pooled.parameter_names
+            ranges = parameter_ranges(project.parameters, names)
+            scales = parameter_transforms(project.parameters, names)
+            pooled = ParameterEnsemble(pooled.table, ranges=ranges, transforms=scales)
             limit = keep
             if limit is None and how == "pooled":
                 limit = len(members)
@@ -735,7 +742,9 @@ class Study:
                 pooled = pooled.select(keep=limit, dedup_tol=dedup_tol)
             table = pooled.table.copy()
             table[SET_ID] = range(len(table))
-            ensemble = ParameterEnsemble(table, ranges=ranges, name=f"{name}/{cell}")
+            ensemble = ParameterEnsemble(
+                table, ranges=ranges, name=f"{name}/{cell}", transforms=scales
+            )
 
             run = project.run_ensemble(
                 sets=ensemble,

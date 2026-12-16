@@ -417,11 +417,11 @@ class GR4J(Model):
         }
         self.parameter_transforms = {
             # X1 (production store capacity): log space (X1 > 0, see parameter_ranges).
-            "production_store:capacity": (math.log, math.exp),
+            "production_store:capacity": (math.log, math.exp, "log"),
             # X2 (groundwater exchange): inverse hyperbolic sine (handles sign).
-            "uh_input:exchange_factor": (math.asinh, math.sinh),
+            "uh_input:exchange_factor": (math.asinh, math.sinh, "asinh"),
             # X3 (routing store capacity): log space (X3 > 0).
-            "uh_input:routing_capacity": (math.log, math.exp),
+            "uh_input:routing_capacity": (math.log, math.exp, "log"),
             # X4 (unit hydrograph time base): original GR4J spreadsheet transform,
             # real = exp(t) + 0.5 (inverse log(X4 - 0.5)); needs X4 > 0.5.
             "uh_input:uh_base_time": (

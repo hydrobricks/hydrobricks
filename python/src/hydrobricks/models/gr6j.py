@@ -127,7 +127,7 @@ class GR6J(GR4J):
         super()._define_parameter_transforms()
         self.parameter_transforms.update(
             {
-                "uh_input:exchange_threshold": (math.asinh, math.sinh),
-                "uh_input:exp_store_coeff": (math.log, math.exp),
+                "uh_input:exchange_threshold": (math.asinh, math.sinh, "asinh"),
+                "uh_input:exp_store_coeff": (math.log, math.exp, "log"),
             }
         )

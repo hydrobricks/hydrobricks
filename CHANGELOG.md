@@ -11,6 +11,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Ensemble coverage: the interval score (Gneiting and Raftery, 2007), absolute and relative to the mean observed discharge, to rank bands by width and misses together; the nominal share of the envelope of n sets (`lower=0, upper=1`) is `(n-1)/(n+1)` instead of 1. `hydrobricks study assess --ensemble` prints the relative interval score.
 - `Study.combine_ensembles(across=..., how='best'|'pooled')` and `hydrobricks study combine`: one ensemble per matrix cell out of the parameter sets the jobs of a dimension retained (e.g. the best set of each calibration seed, or the best sets pooled over the seeds), or within each job (`across=None`), with no further calibration.
+- Parameter scales: each parameter spec declares the space it is sampled and calibrated in (`ParamSpec.scale`: `linear`, `log` or `asinh`), by one rule: a positive range spanning two orders of magnitude or more is on a log scale. `ParameterSet.set_scale()` / `get_scale()`, and `calibration.scale` in project files (e.g. `{k_slow_1: linear}`) to override it.
+
+### Changed
+
+- The reservoir response factors, the brick capacities (Socont `A`, HBV `fc`, PREVAH `fc`), the channel width and reference discharge, `reference_swe` and `rho_scale` are now sampled on a log scale in every model, as Socont `k_slow`/`beta` and the GR4J stores already were. Monte Carlo and LHS runs of HBV-96, PREVAH and the Socont `A` therefore draw different sets than before. Lowering a log-scaled minimum to 0 now needs `calibration.scale: {name: linear}`.
+
+### Fixed
+
+- Ensemble selection: `dedup_tol`, the warning on nearly identical sets and `ParameterEnsemble.spread()` measured log-scaled parameters in real units, so a parameter spanning several decades counted as identical over all but its top one. They now measure every parameter in the space it was sampled in.
 
 
 ## 0.9.7 - 2026-12-11

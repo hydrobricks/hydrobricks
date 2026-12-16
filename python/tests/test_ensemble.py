@@ -1152,3 +1152,36 @@ def test_study_uncalibrated_job_skips_the_ensemble(tmp_path):
     record = json.loads((study.results_dir / "nse.json").read_text(encoding="utf-8"))
     assert "ensemble" not in record
     assert record["scores"]
+
+
+def test_dedup_and_spread_measure_log_scaled_parameters_in_decades():
+    """A log-scaled parameter is compared in decades, not in real units."""
+    import math
+
+    from hydrobricks.parameters import ParameterTransform
+
+    table = pd.DataFrame({"score": [0.9, 0.8, 0.7, 0.6], "k": [1e-4, 1e-3, 0.5, 0.55]})
+    ranges = {"k": (1e-4, 1.0)}
+    linear = hb.ParameterEnsemble(table, ranges=ranges)
+    # 1e-4 and 1e-3 differ by 0.09 % of the range: the same in real units.
+    assert linear.select(dedup_tol=0.1).set_ids == [0, 2]
+
+    transforms = {"k": ParameterTransform(math.log, math.exp, scale="log")}
+    log = hb.ParameterEnsemble(table, ranges=ranges, transforms=transforms)
+    # A decade apart, a quarter of the 4-decade range: distinct.
+    selected = log.select(dedup_tol=0.1)
+    assert selected.set_ids == [0, 1, 2]
+    assert selected.transforms == transforms
+
+    first_two = hb.ParameterEnsemble(
+        table.iloc[:2], ranges=ranges, transforms=transforms
+    )
+    assert first_two.spread().loc["k", "range_covered"] == pytest.approx(0.25)
+
+
+def test_from_sampler_ranges_and_transforms_follow_the_parameter_set():
+    from hydrobricks.ensemble import parameter_transforms
+
+    parameters = hb.models.Socont(soil_storage_nb=2).generate_parameters()
+    transforms = parameter_transforms(parameters, ["k_slow_1", "a_snow", "A"])
+    assert set(transforms) == {"k_slow_1", "A"}

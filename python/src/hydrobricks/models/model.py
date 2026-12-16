@@ -149,7 +149,9 @@ class Model(ABC):
         self._glacier_module: Any = None
         self.parameter_aliases: dict[str, str] = dict()
         self.parameter_constraints: list[tuple[str, ...]] = []
-        self.parameter_transforms: dict[str, tuple[Any, Any]] = dict()
+        # {name: (to_transformed, to_real)} or (to_transformed, to_real, scale),
+        # the scale naming the kind of transform ('log', 'asinh'; else 'custom').
+        self.parameter_transforms: dict[str, tuple] = dict()
         self.parameter_ranges: dict[str, tuple[float, float]] = dict()
         # Parameters tied to another one, as {dependent: (driver, factor)}: the
         # dependent is not calibrated and always equals driver * factor.
@@ -1016,9 +1018,10 @@ class Model(ABC):
                 ps.set_values({key: value})
 
         # Apply transforms after aliases so keys may be aliases or "component:name".
-        for key, (to_transformed, to_real) in self.parameter_transforms.items():
+        # They replace the default scale of the parameter specs.
+        for key, (to_transformed, to_real, *scale) in self.parameter_transforms.items():
             if ps.has(key):
-                ps.set_transform(key, to_transformed, to_real)
+                ps.set_transform(key, to_transformed, to_real, *scale)
 
         for constraint in self.parameter_constraints:
             ps.define_constraint(*constraint)

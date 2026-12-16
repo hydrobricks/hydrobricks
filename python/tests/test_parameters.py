@@ -950,3 +950,105 @@ def test_relinking_replaces_previous_link():
     parameter_set.link_parameter("slz3:response_factor", "k_a", factor=0.25)
     parameter_set.set_values({"k_a": 0.8})
     assert parameter_set.get("k_b") == pytest.approx(0.2)
+
+
+# --------------------------------------------------------------------------- #
+# Sampling scales
+# --------------------------------------------------------------------------- #
+def _all_param_specs():
+    from hydrobricks import parameters as module
+
+    specs = []
+    for spec_list in module.PROCESS_PARAM_SPECS.values():
+        specs.extend(spec_list)
+    for spec_list in module.CHANNEL_ROUTING_PARAM_SPECS.values():
+        specs.extend(spec_list)
+    specs.extend(module.BRICK_PARAM_SPECS.values())
+    return specs
+
+
+def test_param_specs_follow_the_log_scale_rule():
+    """Positive ranges spanning two orders of magnitude are on a log scale."""
+    from hydrobricks.parameters import LOG_SCALE_RATIO, SCALES
+
+    for spec in _all_param_specs():
+        assert spec.scale in SCALES, spec.name
+        low, high = spec.min, spec.max
+        if isinstance(low, list) or low is None or high is None:
+            assert spec.scale == "linear", spec.name
+            continue
+        if spec.scale == "log":
+            assert low > 0, f"{spec.name}: a log scale needs a positive minimum"
+        if low > 0 and high / low >= LOG_SCALE_RATIO:
+            assert spec.scale == "log", f"{spec.name} [{low}, {high}] is not log"
+
+
+def _log_scaled_parameter_set():
+    parameter_set = hb.ParameterSet()
+    parameter_set.define_parameter(
+        component="slow_reservoir",
+        name="response_factor",
+        aliases=["k"],
+        min_val=0.0001,
+        max_val=1,
+        scale="log",
+    )
+    return parameter_set
+
+
+def test_define_parameter_on_a_log_scale_samples_in_log_space():
+    pytest.importorskip("spotpy")
+    parameter_set = _log_scaled_parameter_set()
+    assert parameter_set.get_scale("k") == "log"
+    parameter_set.allow_changing = ["k"]
+    (param,) = parameter_set.get_for_spotpy()
+    # spotpy rounds its bounds.
+    assert param.minbound == pytest.approx(math.log(0.0001), abs=0.01)
+    assert param.maxbound == pytest.approx(0.0, abs=0.01)
+
+
+def test_define_parameter_log_scale_falls_back_to_linear_from_zero():
+    parameter_set = hb.ParameterSet()
+    parameter_set.define_parameter(
+        component="canopy", name="capacity", min_val=0, max_val=10, scale="log"
+    )
+    assert parameter_set.get_scale("canopy:capacity") == "linear"
+
+
+def test_change_range_down_to_zero_needs_a_linear_scale():
+    parameter_set = _log_scaled_parameter_set()
+    with pytest.raises(hb.ConfigurationError, match="log scale"):
+        parameter_set.change_range("k", 0, 1)
+    parameter_set.set_scale("k", "linear")
+    parameter_set.change_range("k", 0, 1)
+    assert parameter_set.get_scale("k") == "linear"
+    assert parameter_set.get_transform("k") is None
+
+
+def test_set_scale_checks_the_scale_and_the_range():
+    parameter_set = hb.ParameterSet()
+    parameter_set.define_parameter(
+        component="snowpack", name="degree_day_factor", min_val=0, max_val=10
+    )
+    assert parameter_set.get_scale("snowpack:degree_day_factor") == "linear"
+    with pytest.raises(hb.ConfigurationError, match="does not fit"):
+        parameter_set.set_scale("snowpack:degree_day_factor", "log")
+    with pytest.raises(hb.ConfigurationError, match="Unknown parameter scale"):
+        parameter_set.set_scale("snowpack:degree_day_factor", "sqrt")
+    parameter_set.set_scale("snowpack:degree_day_factor", "asinh")
+    assert parameter_set.get_scale("snowpack:degree_day_factor") == "asinh"
+
+
+def test_models_share_the_scale_of_a_kind_of_parameter():
+    """The same kind of parameter is on the same scale in every model."""
+    socont = hb.models.Socont(soil_storage_nb=2).generate_parameters()
+    hbv = hb.models.HBV96().generate_parameters()
+    for name in ("k_slow_1", "k_slow_2", "beta", "A"):
+        assert socont.get_scale(name) == "log", name
+    for name in ("k_uz", "k_lz", "fc"):
+        assert hbv.get_scale(name) == "log", name
+    assert socont.get_scale("a_snow") == "linear"
+    # The Socont response factors keep the reference formulation, a log of the
+    # rate in 1/h.
+    socont.set_values({"k_slow_1": 0.24})
+    assert socont.get_transformed("k_slow_1") == pytest.approx(math.log(0.01))

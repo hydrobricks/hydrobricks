@@ -4,7 +4,7 @@ Parameters and calibration
 ==========================
 
 All parameters for a model run are held in a single ``ParameterSet`` object.
-Each parameter has the following attributes
+Each parameter is a ``Parameter`` object with the following attributes
 (more information in :ref:`the Python API <api_parameterset>`):
 
 * **component**: the model component it belongs to (e.g., ``glacier``, ``slow_reservoir``)
@@ -13,7 +13,7 @@ Each parameter has the following attributes
 * **aliases**: short names accepted by ``set_values()`` (e.g., ``a_snow``)
 * **value**: the currently assigned value
 * **min** / **max**: the valid range, used during calibration and for validation
-* **default_value**: a pre-set value, if any. Parameters with defaults (such as melt
+* **default**: a pre-set value, if any. Parameters with defaults (such as melt
   temperatures) are optional — you only need to set them if you want to deviate from
   the default.
 * **mandatory**: whether the user must supply a value (i.e., the parameter has no default)
@@ -49,6 +49,37 @@ as is (e.g., ``PERC`` and ``perc`` are equivalent):
 .. code-block:: python
 
    parameters.set_values({'A': 100, 'k_slow': 0.01, 'a_snow': 5})
+
+
+Inspecting parameters
+----------------------
+
+``get()`` returns the value of a parameter, and ``get_parameter()`` the whole
+``Parameter`` object, by full name or alias. Iterating over a parameter set gives
+its parameters in definition order:
+
+.. code-block:: python
+
+   parameters.get('a_snow')                    # -> 5
+   a_snow = parameters.get_parameter('a_snow')
+   a_snow.min, a_snow.max, a_snow.unit         # -> (2, 20, 'mm/d/°C')
+   a_snow.full_name                            # -> 'type:snowpack:degree_day_factor'
+
+   for parameter in parameters:
+       print(parameter.full_name, parameter.value)
+
+``get_model_parameters()`` gives the same list without the data parameters (those of
+the forcing spatialization, such as lapse rates). ``to_dataframe()`` gives the
+parameters as a table, one row per parameter, which is convenient for a look at the
+whole set:
+
+.. code-block:: python
+
+   print(parameters.to_dataframe()[['name', 'aliases', 'value', 'min', 'max']])
+
+The table is a copy: editing it, or the objects returned by ``get_parameter()``,
+bypasses the range and constraint checks. Change a parameter through the methods of
+the parameter set (``set_values()``, ``change_range()``, ``set_scale()``, ...).
 
 
 Parameter constraints
@@ -136,8 +167,57 @@ the optimisation better behaved — a storage capacity that spans orders of
 magnitude is calibrated in log space, while an exchange coefficient that may be
 negative or positive is calibrated through an inverse hyperbolic sine.
 
-Pre-built models attach the appropriate transforms automatically. GR4J and GR6J
-follow the airGR ``TransfoParam`` conventions:
+Sampling scales
+^^^^^^^^^^^^^^^
+
+Every parameter declares the **scale** it is sampled and calibrated in:
+``linear``, ``log`` or ``asinh``. One rule sets it, the same in every model: a
+parameter whose range is positive and spans at least two orders of magnitude
+(``max / min >= 100``) is on a log scale. A uniform draw on a linear scale over
+[0.0001, 1] puts 90 % of the samples above 0.1; on a log scale, each decade gets
+the same share. This is also the uninformative prior for a parameter whose order
+of magnitude is unknown.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 40 60
+
+   * - On a log scale (all models)
+     - Examples
+   * - Reservoir response factors
+     - Socont ``k_slow_1``, ``k_slow_2``; HBV ``k_uz``, ``k_lz``; PREVAH ``k0``,
+       ``k1``, ``k_gw1``, ``k_gw2``
+   * - Brick capacities
+     - Socont ``A``, HBV ``fc``, PREVAH ``fc``, GR4J ``X1``
+   * - Other wide positive ranges
+     - Socont ``beta``, GR4J/GR6J ``X3``, ``X6``, the channel width and
+       reference discharge, ``reference_swe``, ``rho_scale``
+
+The other parameters (melt factors, correction factors, thresholds, fractions,
+any range starting at 0) are linear. A spec whose range is lowered to 0 for a
+given brick (e.g. the canopy capacity ``ic``) falls back to linear.
+
+Change the scale of a parameter with ``set_scale()``, or with
+``calibration.scale`` in a :doc:`project file <project-files>`:
+
+.. code-block:: python
+
+   parameters.get_scale('k_slow_1')         # -> 'log'
+   parameters.set_scale('k_slow_1', 'linear')
+   parameters.change_range('k_slow_1', 0, 0.5)
+
+.. code-block:: yaml
+
+   calibration:
+     scale:
+       k_slow_1: linear
+
+A log scale needs a positive minimum: lowering the minimum of a log-scaled
+parameter to 0 is refused until its scale is made linear.
+
+Some models replace the scale of a parameter by a transform of their own, to
+follow a literature formulation. GR4J and GR6J follow the airGR ``TransfoParam``
+conventions:
 
 .. list-table::
    :header-rows: 1
@@ -165,12 +245,16 @@ follow the airGR ``TransfoParam`` conventions:
      - ``log``
      - > 0
 
-GSM-Socont calibrates the quickflow coefficient ``beta`` in log space. Its range
-spans three orders of magnitude ([100, 100000]), and the discharge responds to
-relative rather than absolute changes of ``beta``. The slow-reservoir response
-factors ``k_slow_1`` and ``k_slow_2`` [1/d] are calibrated as
-:math:`\log(k/24)`, the logarithm of the rate in 1/h used by the reference
-implementation; their ranges span four orders of magnitude ([0.0001, 1]).
+GSM-Socont calibrates the slow-reservoir response factors ``k_slow_1`` and
+``k_slow_2`` [1/d] as :math:`\log(k/24)`, the logarithm of the rate in 1/h used by
+the reference implementation: a log scale, in the reference's units. Its
+quickflow coefficient ``beta`` ([100, 100000]) is on a log scale by the rule
+above; the discharge responds to relative rather than absolute changes of
+``beta``.
+
+The parameter ensembles measure the distance between sets (``dedup_tol``) and
+their spread in the same space: a log-scaled parameter in decades (see
+:ref:`parameter ensembles <parameter-ensembles>`).
 
 How it works:
 
@@ -202,7 +286,7 @@ transformed → real)`` pair of monotonic functions:
 
 .. code-block:: python
 
-   parameters.set_transform('k_slow', math.log, math.exp)
+   parameters.set_transform('k_slow', math.log, math.exp, scale='log')
 
 Transforms are not supported on list-valued parameters.
 
@@ -283,8 +367,8 @@ enters the model:
 
 .. code-block:: python
 
-   # The property is given as a (name, unit) pair and one value per hydro unit.
-   hydro_units.add_property(('fc', 'mm'), field_capacities)
+   # The property is given with one value per hydro unit, and its unit.
+   hydro_units.add_property('fc', field_capacities, 'mm')
 
    parameters = model.generate_parameters()
    parameters.set_spatial('fc', 'fc')      # parameter name, property name
@@ -317,7 +401,7 @@ properties, January first:
 
    for month in range(1, 13):
        # one value per hydro unit, for that month
-       hydro_units.add_property((f'fc_{month:02d}', 'mm'), capacities[:, month - 1])
+       hydro_units.add_property(f'fc_{month:02d}', capacities[:, month - 1], 'mm')
 
    parameters.set_spatial_monthly(
        'fc', [f'fc_{month:02d}' for month in range(1, 13)]
@@ -586,6 +670,189 @@ scored directly with ``model.eval(metric, obs, period=periods.validation)``.
 See the complete example in ``examples/basics/calibrate_validate_periods.py``.
 
 
+.. _parameter-ensembles:
+
+Parameter uncertainty (ensembles)
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A calibration returns one best parameter set, but many sets usually fit the
+observations almost as well — and they disagree on everything the observations
+do not constrain. :class:`~hydrobricks.ParameterEnsemble` keeps those sets and
+:func:`~hydrobricks.run_ensemble` runs them all, so a simulation comes with a
+band instead of a single line.
+
+Select the sets out of a finished calibration:
+
+.. code-block:: python
+
+   sampler = trainer.calibrate(spot_setup, 'mc', 5000)
+
+   ens = hb.ParameterEnsemble.from_sampler(sampler, threshold=0.7, keep=50)
+   ens.to_csv('parameter_sets.csv')     # one row per set, real values
+
+   print(len(ens))
+   print(ens.spread())       # per parameter: min/median/max, range covered
+
+``from_sampler`` reads the sampled sets through
+:func:`trainer.get_results <hydrobricks.trainer.get_results>`, so the stored
+values are mapped back to **real** parameter values (undoing any
+:ref:`transform <parameter-transforms>`) and the scores are always skills where
+higher is better, whatever the algorithm's optimization direction. The sets the
+calibration rejected (constraints, out-of-range draws) are dropped. The
+selection combines:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 80
+
+   * - Argument
+     - Meaning
+   * - ``keep``
+     - How many sets at most, the best ones.
+   * - ``threshold``
+     - Keep the sets scoring at least this much — a behavioural threshold, the
+       GLUE way of defining an ensemble.
+   * - ``quantile``
+     - Keep the sets at or above this quantile of the scores (``0.99``: the
+       best percent).
+   * - ``pareto``
+     - Keep the non-dominated front of a multi-objective calibration
+       (``combine='pareto'``).
+   * - ``dedup_tol``
+     - Drop a set that repeats one already kept, as a fraction of the parameter
+       range (``0.01``: within 1 % on *every* parameter), in the space the
+       parameter was sampled in (a log-scaled one in decades).
+   * - ``objective``
+     - Which score column to rank on, for a multi-objective calibration.
+
+.. warning::
+
+   The best 50 sets of a **converging** optimizer (``dds``, ``sceua``) are
+   variations of one solution — that is what convergence means — and their band
+   is meaninglessly narrow. A parameter uncertainty sample comes from ``'mc'``,
+   ``'lhs'``, ``'dream'`` or ``'demcz'`` with a behavioural ``threshold``, or
+   from the Pareto front of a multi-objective run. The selection warns when the
+   retained sets cover less than 1 % of the parameter ranges.
+
+Then run them. The model is **not** set up again: it is reset between runs, as
+during a calibration, so N sets cost N simulations and nothing more:
+
+.. code-block:: python
+
+   run = hb.run_ensemble(
+      socont_full, parameters, ens,
+      forcing=forcing,
+      observations=obs,
+      periods=periods,
+      metrics=['kge_2012', 'nse'],
+      transform=[None, 'power(0.2)'],
+   )
+
+   run.discharge              # one column per set, indexed by date
+   run.quantiles([0.05, 0.5, 0.95])    # the uncertainty band
+   run.scores                 # per set: (period, transform, metric) columns
+   run.score_summary()        # the spread of the scores over the sets
+   run.coverage(obs, periods) # share of observations inside the band
+   run.to_csv('ensemble/')    # sets, series, band, scores
+
+The parameter values of the ``ParameterSet`` are restored when the run returns:
+an ensemble is an analysis, not a change of the calibrated parameters. A set
+that cannot be run (out of range, constraints not satisfied, a model failure)
+is reported in ``run.skipped`` rather than aborting the whole ensemble, and
+``keep_discharge=False`` keeps only the scores when the series of every set
+would not fit in memory.
+
+``coverage`` gives the numbers a band is judged on, per period: the share of
+the observations it contains (``coverage``) — the closer to its nominal width
+(90 % for a 5-95 % band) the better calibrated the ensemble is — the shares
+under and over it (``below``: the model too high there; ``above``: too low),
+how wide it had to be (``band_width``, and ``relative_width`` over the mean
+observed discharge, comparable between catchments), and the coverage of the
+high and low flows alone (``coverage_high``: observations above their 90th
+percentile; ``coverage_low``: below their 10th), where a band usually fails
+first. The observations are matched to the simulation by date, so a record
+that starts later or has gaps is compared on the days it has.
+
+Two more columns put these numbers in perspective. ``nominal`` is the share the
+band should hold: ``upper - lower`` for a quantile band, but ``(n - 1) / (n +
+1)`` for the envelope of ``n`` sets (``lower=0, upper=1``) — the chance that a
+new member falls between the extremes of ``n`` others, 0.82 for 10 sets. With
+few sets, a 5-95 % band is the envelope anyway, so compare its coverage to that
+value, not to 0.90. ``interval_score`` (and ``relative_interval_score``, over
+the mean observed discharge) is the interval score of Gneiting and Raftery
+(2007): the band width plus, for every observation outside it, its distance to
+the band divided by the share left out on that side. Lower is better, and it is
+the one number to rank bands by: a band cannot score well by being wide (which
+buys coverage) nor by being narrow (which buys width), only by being both
+narrow and right.
+
+``plot`` draws the band against the observations, with the median, the set
+with the best selection score and, in the legend, the share of observations
+inside the band (the same number as ``coverage``). It needs matplotlib.
+
+.. code-block:: python
+
+   ax = run.plot(obs, period='validation', periods=periods)
+   run.plot(obs, period=('2015-10-01', '2016-09-30'), log=True,
+            path='band_2016.png')       # log axis for the low flows
+
+A period name, a :class:`~hydrobricks.periods.Period` or a ``(start, end)`` pair
+selects the window: decades of daily values make an unreadable figure. The
+band spans ``lower`` to ``upper`` (5 % and 95 % by default); ``ax=`` draws on
+existing axes and the axes are returned for further styling.
+
+A band built from the parameters alone ignores the errors of the forcing, of
+the observations and of the model structure, so it usually holds well under
+its nominal share of the observations. A low coverage is therefore expected;
+what it tells is where the model misses (often the peaks and the recessions)
+rather than how wide the true uncertainty is.
+
+A parameter feeding the forcing spatialization (a ``data`` parameter such as a
+precipitation correction factor) is handled as during a calibration: the
+forcing operations are replayed for every set, so the new value actually
+reaches the model. The ``forcing`` argument is then required.
+
+The sets are independent, so they can run side by side: with ``workers=N`` they
+are shared out between N threads, each running its own model (the simulation
+releases the GIL, so the threads really run in parallel). A model cannot run
+two sets at once, so the ``N - 1`` extra models come from a ``setup_factory``,
+a callable returning a new ``(model, parameters, forcing)`` triple set up like
+the first one. The parameter values not in the sets are copied from
+``parameters`` onto every worker, and the result is identical to a sequential
+run, in the same order.
+
+.. code-block:: python
+
+   def setup_factory():
+       model = hb.models.Socont(soil_storage_nb=2)
+       model.setup(spatial_structure=hydro_units, output_path='outputs',
+                   start_date='1981-01-01', end_date='2020-12-31')
+       return model, model.generate_parameters(), forcing
+
+   run = hb.run_ensemble(
+      socont_full, parameters, ens,
+      forcing=forcing, observations=obs, periods=periods,
+      workers=8, setup_factory=setup_factory,
+   )
+
+Every worker holds a full model in memory and costs one setup. A
+:ref:`project <project-files-ensemble>` builds the workers itself
+(``workers`` in its ``ensemble`` section, or ``project.run_ensemble(workers=8)``).
+
+The sets need not come from a calibration at all: a CSV with one column per
+parameter is enough, which is how a published or hand-made collection of sets
+is run.
+
+.. code-block:: python
+
+   ens = hb.ParameterEnsemble.from_csv('parameter_sets.csv')
+   ens.check(parameters)      # names, ranges and constraints, all at once
+
+The same workflow is declared as data in a :ref:`project file
+<project-files-ensemble>`, and aggregated over a whole comparison matrix in a
+:ref:`study file <study-files>`.
+
+
 .. _parallel_calibration:
 
 Parallel calibration
@@ -770,14 +1037,30 @@ as used by GLAMOS) measures. Per glacier hydro unit and observation period:
 
 .. math::
 
-   B = \Delta S - \sum_t M_\text{ice}
+   B = \Delta S - \sum_t M_\text{ice} + \sum_t T
 
-where :math:`S` is the glacier snowpack water equivalent (a stock) and
-:math:`M_\text{ice}` the glacier ice-melt flux. This follows from
+where :math:`S` is the glacier snowpack water equivalent (a stock),
+:math:`M_\text{ice}` the glacier ice-melt flux and :math:`T` the snow transformed into
+ice. This follows from
 :math:`B = (P_\text{snow} + \text{refreeze}) - (M_\text{snow} + M_\text{ice})` together
-with :math:`\mathrm{d}S/\mathrm{d}t = P_\text{snow} + \text{refreeze} - M_\text{snow}`, so
-the snowfall, snowmelt and refreezing terms collapse into :math:`\Delta S` and only the
-snowpack stock and the ice melt are needed.
+with :math:`\mathrm{d}S/\mathrm{d}t = P_\text{snow} + \text{refreeze} - M_\text{snow} - T`,
+so the snowfall, snowmelt and refreezing terms collapse into :math:`\Delta S` and only the
+snowpack stock, the ice melt and the snow-to-ice transfer are needed.
+
+The transfer term matters only when snow is turned into ice: that snow leaves the
+snowpack but not the glacier, so it must not count as ablation. Both mechanisms are
+accounted for automatically:
+
+* the continuous :ref:`snow-to-ice transformation process
+  <snow-to-ice-transformation-process>` (``snow_ice_transformation`` model option), whose
+  output is read from the recorded series;
+* the :ref:`ActionGlacierSnowToIceTransformation <snow-to-ice-transformation>` action,
+  which moves the whole glacier snowpack to the ice at the start of its date. The amount
+  it transfers is the snowpack recorded at the end of the previous time step; the action
+  dates are taken from the actions registered with ``model.add_action()``.
+
+Without any transformation, :math:`T = 0` and the balance reduces to
+:math:`\Delta S - \sum_t M_\text{ice}`.
 
 This **flux-based surface** balance is preferred over a state difference
 :math:`\Delta(\text{snow} + \text{ice})`. With a delta-h evolution, the state difference
@@ -790,8 +1073,9 @@ glacier area, for self-consistency with the simulated geometry.
 
 .. note::
 
-   The glacier snowpack and ice-melt series must be recorded so they can be read from
-   memory each iteration (no file dump). Two options:
+   The glacier snowpack and ice-melt series (and the snow-to-ice transformation output,
+   when the model has that process) must be recorded so they can be read from memory
+   each iteration (no file dump). Two options:
 
    * create the model with ``record_all=True`` (records everything), or
    * record only what the signal needs by calling ``glacier_mb.configure_recording(model)``

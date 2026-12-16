@@ -8,6 +8,39 @@ update) and behaviour changes (results that differ, or inputs that are now rejec
 complete list of changes, see the
 `changelog <https://github.com/hydrobricks/hydrobricks/blob/main/CHANGELOG.md>`_.
 
+v0.9.7 to v0.9.8
+----------------
+
+Breaking changes:
+
+* ``ParameterSet`` stores its parameters as ``Parameter`` objects instead of a
+  pandas DataFrame. ``parameters.parameters`` still returns a DataFrame, but as a
+  read-only snapshot: assigning to it (e.g. ``parameters.parameters.loc[0, 'value']``)
+  no longer changes the parameter set. Use ``set_values()`` and the other setters,
+  ``get_parameter(name)`` to read a parameter's fields, and ``to_dataframe()`` for
+  the table.
+* ``get_model_parameters()`` returns a list of ``Parameter`` objects (was a
+  DataFrame), and ``set_random_values()`` returns a dict of the assigned values
+  (was a one-row DataFrame).
+* ``HydroUnits`` no longer stores its table with (property, unit) columns.
+  ``hydro_units.hydro_units`` returns a copy with one column per property:
+  ``hydro_units.hydro_units['elevation']`` is a Series (was a one-column
+  DataFrame), so drop ``.iloc[:, 0]``, ``.values[:, 0]`` and ``('elevation', 'm')``
+  keys. Assigning to the copy no longer changes the hydro units. Read a property
+  with ``get(name)`` and its unit with ``get_unit(name)``, and use
+  ``to_dataframe(with_units=True)`` for the former layout.
+* ``add_property()`` takes the name and the unit apart:
+  ``add_property('fc', values, 'mm')``. The ``(name, unit)`` pair still works, with
+  a deprecation warning. Adding an existing property now replaces it (it added a
+  second column).
+
+Behaviour changes:
+
+* The known hydro unit properties are converted to a standard unit when they are
+  loaded (see :ref:`hydro-unit-properties`): an elevation in km is converted to m
+  (it failed), and an area or elevation in a unit that cannot be converted is
+  rejected.
+
 v0.9.5 to v0.9.6
 ----------------
 

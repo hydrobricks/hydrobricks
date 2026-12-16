@@ -61,7 +61,7 @@ An annotated example
 .. code-block:: yaml
 
    model:
-     name: socont              # socont, gr4j, gr6j, hbv or hbv96
+     name: socont              # socont, gr4j, gr6j, hbv96 or prevah_unibe
      options:                  # forwarded to the model class (see the models page)
        soil_storage_nb: 2
        surface_runoff: linear_storage
@@ -119,6 +119,9 @@ An annotated example
      transform: power(0.2)
      parameters: [a_snow, A, k_slow_1, k_slow_2, k_quick, percol]
      options: {ngs: 8}         # optional: the algorithm's own settings
+     # scale: {A: linear}      # optional: sample a parameter on another scale
+                               # (default: log for wide positive ranges, see
+                               # Parameters > Sampling scales)
 
 Relative paths are resolved from the directory containing the project file.
 Two example project files are available in the
@@ -514,7 +517,7 @@ Section reference
 
 ``model``
    Either ``name`` — a pre-built model class (``socont``, ``gr4j``,
-   ``gr6j``, ``hbv``, ``hbv96``, ``prevah_unibe``) — or ``structure`` — a
+   ``gr6j``, ``hbv96``, ``prevah_unibe``) — or ``structure`` — a
    :ref:`custom model structure <custom-structures>` declared as data (a
    YAML file path or an inline mapping). ``options`` is passed to the model
    constructor (see the :ref:`models page <models>` for each model's
@@ -581,7 +584,8 @@ Section reference
 ``actions``
    Optional: changes applied to the model during the simulation (see
    :ref:`below <project-files-actions>`). ``glacier_evolution`` replays a
-   precomputed glacier evolution lookup table.
+   precomputed glacier evolution lookup table; ``snow_to_ice`` turns the snow
+   left on the glaciers into ice once a year.
 
 ``calibration``
    Optional: how to optimize the parameters (see
@@ -589,7 +593,8 @@ Section reference
    algorithm name, default ``dds``), ``repetitions``, ``objective`` (a
    metric name, default: the non-parametric KGE), ``transform`` (an optional
    :ref:`discharge transformation <discharge-transformations>` applied in the
-   objective, e.g. ``power(0.2)``) and ``parameters`` — the names of the
+   objective, e.g. ``power(0.2)``, or a list of them, whose metrics are
+   averaged, e.g. ``[none, "power(0.2)"]``) and ``parameters`` — the names of the
    parameters to calibrate (model parameters or ``data_parameters``).
    Declaring it requires ``observations`` and a calibration period.
    ``options`` is a mapping of the algorithm's own settings, forwarded to its
@@ -723,10 +728,62 @@ The lookup tables are read from ``lookup_tables`` under their default names
 Their first row is the initial state, which must match the glacier area the
 hydro units start from — so the same glacier extent has to initialize both the
 lookup table and the ``hydro_units.land_covers``. The ice volume is tracked, so
-the glacier cannot be an infinite storage.
+the glacier cannot be an infinite storage. A table that does not match the
+glacier cover is rejected when the project is set up (``ModelError``).
 
-Other actions (land cover changes, snow-to-ice transformation) are added in
-Python on ``project.model`` (see :ref:`below <project-files-python>`).
+.. _project-files-snow-to-ice:
+
+Snow-to-ice transformation
+--------------------------
+
+The snow that outlasts the melt season on a glacier would otherwise pile up
+year after year. It can be turned into ice in two ways, which can be combined
+with a glacier evolution:
+
+* **continuously**, by a process of the glacier snowpack, chosen with the
+  ``snow_ice_transformation`` model option: ``transform:snow_ice_constant`` (a
+  constant rate, parameter ``snow_ice_rate``) or ``transform:snow_ice_swat``
+  (the SWAT formulation, parameter ``snow_ice_basal_acc_coeff``), see
+  :ref:`the processes <processes>`;
+* **once a year**, at the end of the accumulation season, by the
+  ``snow_to_ice`` action, which moves the whole remaining snowpack into the
+  ice.
+
+.. code-block:: yaml
+
+   model:
+     name: socont
+     options:
+       land_cover_types: [ground, glacier]
+       land_cover_names: [ground, glacier]
+       glacier_infinite_storage: false
+       snow_ice_transformation: transform:snow_ice_swat   # continuous
+
+   actions:
+     snow_to_ice:                 # yearly; 'snow_to_ice: true' takes the defaults
+       land_cover: glacier        # a glacier cover or a list of them
+       update_month: September    # default: 'September'
+       update_day: 30             # default: 30
+
+The action applies to every listed glacier cover (e.g.
+``[glacier_ice, glacier_firn]`` for covers split at the equilibrium line), each
+of which must be a glacier cover of the model. It adds the snow to the ice, so
+it needs a finite ice storage (``glacier_infinite_storage: false``).
+
+In a :ref:`study <study-files>`, the method can be a matrix dimension, the
+processes through the model options and the yearly transfer through the
+actions:
+
+.. code-block:: yaml
+
+   variants:
+     snow_to_ice:
+       none: {}
+       swat: {model: {options: {snow_ice_transformation: transform:snow_ice_swat}}}
+       yearly: {actions: {snow_to_ice: true}}
+
+Other actions (land cover changes) are added in Python on ``project.model``
+(see :ref:`below <project-files-python>`).
 
 
 .. _project-files-calibration:
@@ -784,6 +841,114 @@ the optimization needs — declare a ``database``:
    repetitions over 40 years, held for the whole calibration. It is off by
    default, and the parameters and objective values alone are enough for a
    convergence analysis.
+
+.. _project-files-ensemble:
+
+Parameter uncertainty: the ensemble section
+-------------------------------------------
+
+Only the best set is applied by default. The optional ``ensemble`` section
+keeps the sets that fit almost as well and runs them all, so the simulation
+comes with a parameter uncertainty band (see :ref:`parameter ensembles
+<parameter-ensembles>`):
+
+.. code-block:: yaml
+
+   calibration:
+     algorithm: mc              # a sampler that explores, not one that converges
+     repetitions: 5000
+     objective: kge_2012
+     parameters: [a_snow, A, k_quick]
+
+   ensemble:
+     threshold: 0.7             # keep every set scoring at least 0.7 (GLUE)
+     keep: 50                   # at most this many, the best ones
+     dedup_tol: 0.01            # drop sets repeating another within 1 % of the range
+     file: parameter_sets.csv   # written after the calibration, read back to run
+     metrics: [kge_2012, nse]   # scored per set and per period
+     transforms: [none, 'power(0.2)']
+     quantiles: [0.05, 0.5, 0.95]
+     workers: 4                 # sets run at the same time (one model each)
+     plot: true                 # band_<period>.png per period (matplotlib)
+
+.. code-block:: python
+
+   project = hb.load_project('project.yaml')
+
+   best = project.calibrate()      # also writes <output>/parameter_sets.csv
+   project.run()                   # the best set, over the full span
+
+   run = project.run_ensemble()    # the retained sets, one run each
+   run.quantiles()                 # the band
+   run.score_summary()             # the spread of the scores
+
+:meth:`Project.calibrate <hydrobricks.Project.calibrate>` selects the sets as
+the section asks and writes them to ``file`` (relative to the output
+directory), adding the :class:`~hydrobricks.ParameterEnsemble` to its record as
+``ensemble``. :meth:`Project.run_ensemble
+<hydrobricks.Project.run_ensemble>` then runs them and writes the sets, the
+series of each one, the band, the per-set scores and the band's coverage of
+the observations per period (``coverage.csv``, see
+:meth:`Project.ensemble_coverage <hydrobricks.Project.ensemble_coverage>`)
+under ``<output>/ensemble/`` (``save: false`` to keep them in memory only).
+From the command line:
+
+.. code-block:: bash
+
+   hydrobricks run project.yaml --ensemble
+
+A section with a ``file`` but no selection key runs the sets of an existing
+file, wherever they come from — no calibration involved:
+
+.. code-block:: yaml
+
+   ensemble:
+     file: published_sets.csv     # next to the project file, or in <output>
+     metrics: [nse]
+
+.. code-block:: bash
+
+   hydrobricks run project.yaml --parameter-sets published_sets.csv
+
+The selection keys (``keep``, ``threshold``, ``quantile``, ``pareto``,
+``dedup_tol``, ``objective``) are those of
+:meth:`ParameterEnsemble.select <hydrobricks.ParameterEnsemble.select>`;
+``keep_discharge: false`` keeps only the scores when the series of every set
+would not fit in memory.
+
+``workers`` runs that many sets at the same time, in threads (default 1). Each
+extra worker runs its own copy of the project, built from the project file and
+set up over the full simulation span, so it costs one setup and one model in
+memory; the parameters left out of the sets keep their current values. The
+result is the same whatever the number of workers. It can also be given at run
+time, ``project.run_ensemble(workers=8)`` or:
+
+.. code-block:: bash
+
+   hydrobricks run project.yaml --ensemble --workers 8
+
+In a :ref:`study <study-files>` run with ``--workers``, every job already runs
+in its own process: keep the ensemble ``workers`` at 1 there, or the two
+multiply.
+
+``plot: true`` also draws the band against the observations, one figure per
+declared period (``band_calibration.png``, ``band_validation.png``) next to the
+other outputs; the whole simulation is drawn only when no other period is
+declared. It needs matplotlib, and ``save``. From the command line:
+
+.. code-block:: bash
+
+   hydrobricks run project.yaml --ensemble --plot
+
+See :meth:`EnsembleRun.plot <hydrobricks.EnsembleRun.plot>` for the figure
+itself.
+
+.. warning::
+
+   The best sets of a converging optimizer (``dds``, ``sceua``) are variations
+   of one solution and their band means nothing. Sample with ``mc``, ``lhs`` or
+   ``dream`` and select on a ``threshold``.
+
 
 The same is available without any Python through :ref:`study files
 <study-files>`, which also cross several settings (catchments, models,

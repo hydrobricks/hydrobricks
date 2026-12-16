@@ -65,7 +65,7 @@ An annotated example
          calibration:
            parameters: [a_snow, A, k_slow_1, k_slow_2, k_quick, percol]
        gr4j:
-         model: {name: gr4j}
+         model: {name: gr4j, options: {snow_melt_process: "melt:degree_day"}}
          calibration:
            parameters: [X1, X2, X3, X4, a_snow]
 
@@ -104,7 +104,11 @@ formulation generic. For a dimension ``d`` with value ``v``:
    ``model.options.soil_storage_nb: [1, 2]``.
 3. **Shorthand** — ``objective`` maps to ``calibration.objective`` and
    ``transform`` to ``calibration.transform``, so the two most common
-   comparison axes stay terse.
+   comparison axes stay terse. A list there gives the values of the dimension,
+   one per job; a combined objective (a list of transforms whose metrics are
+   averaged, see :ref:`discharge transformations <discharge-transformations>`)
+   goes into a variant patch instead, e.g. ``calibration: {transform: [none,
+   "power(0.2)"]}``.
 
 ``exclude`` entries remove every combination matching *all* their items
 (partial match, like GitHub Actions); ``include`` entries — which must give a
@@ -164,6 +168,106 @@ algorithms — ``matrix: {calibration.algorithm: [sceua, dds, ...]}`` — tell y
 what each of them costs as well as what it achieves. It is wall-clock time, so
 only jobs run on comparable hardware, and with the same number of
 ``repetitions``, are comparable.
+
+
+Parameter ensembles per job
+---------------------------
+
+A job whose configuration carries an :ref:`ensemble section
+<project-files-ensemble>` also runs its parameter ensemble: it keeps the
+behavioural sets of its own calibration, runs them all and records the score of
+every set. This is what tells two formulations apart when their best scores are
+within noise of each other — the one whose behavioural sets agree is the one to
+trust:
+
+.. code-block:: yaml
+
+   base:
+     calibration:
+       algorithm: mc
+       repetitions: 5000
+       parameters: [a_snow, A]
+     ensemble:
+       threshold: 0.7
+       keep: 50
+       dedup_tol: 0.01
+
+Each job then writes its sets to ``jobs/<job_id>/parameter_sets.csv`` and its
+ensemble outputs to ``jobs/<job_id>/ensemble/``, and its record carries the
+score of every set, on every period, transform and metric of the
+``evaluation`` section. Aggregated over the matrix:
+
+.. code-block:: python
+
+   table = study.assess_ensemble()        # results/ensemble_scores.csv
+   print(study.band(period='validation')) # the score band per matrix cell
+   coverage = study.assess_coverage()     # results/ensemble_coverage.csv
+
+.. code-block:: bash
+
+   hydrobricks study assess my_study.yaml --ensemble
+
+``assess_ensemble`` is the long-format table (one row per job, set, period,
+transform and metric) and ``band`` pivots it into the quantiles of the score
+per matrix cell — the counterpart of :meth:`Study.pivot
+<hydrobricks.Study.pivot>`, which reports the best set alone. A job that is
+not calibrated (``repetitions: 0``) has no sets to select from: it is still
+assessed on its single parameter set, and simply contributes no ensemble.
+
+``assess_coverage`` tells whether the bands are honest: one row per job and
+period with the share of the observations inside the band against its nominal
+width, the shares under and over it, its width relative to the mean flow and
+the coverage of the high and low flows (see :meth:`EnsembleRun.coverage
+<hydrobricks.EnsembleRun.coverage>`). ``study assess --ensemble`` prints it for
+the compared period.
+
+An ensemble multiplies a job's model runs by the number of retained sets, so it
+costs about as much as a short calibration per job; ``keep`` is the knob.
+
+Combining jobs: calibration seeds and pools
+-------------------------------------------
+
+The jobs that differ only by one dimension — typically the calibration seed —
+are calibrations of the same setup. :meth:`Study.combine_ensembles
+<hydrobricks.Study.combine_ensembles>` gathers their parameter sets into one
+ensemble per remaining cell, runs it over the full span and reports its
+coverage, without any further calibration:
+
+.. code-block:: yaml
+
+   base:
+     ensemble: {keep: 100}          # every job retains its best 100 sets
+   variants:
+     seed:
+       seed01: {calibration: {seed: 9000}}
+       seed02: {calibration: {seed: 9001}}
+       # ...
+   matrix:
+     method: [dds, lhs]
+     seed: [seed01, seed02]          # ...
+
+.. code-block:: python
+
+   study.combine_ensembles(across='seed', how='best')     # one optimum per seed
+   study.combine_ensembles(across='seed', how='pooled',   # best 10 of all seeds
+                           keep=10, dedup_tol=0.01)
+   study.combine_ensembles(across=None, how='pooled',     # within each job:
+                           keep=10, dedup_tol=0.1,        # 10 sets that differ
+                           name='spread')
+
+``how='best'`` takes the best set of each job; ``how='pooled'`` selects again
+among the sets every job retained — the best ``keep`` of all the samples, since
+a job's retained sets are its best ones. With ``across=None`` each job is its
+own cell, which chooses a second ensemble out of one calibration (e.g. the best
+10 that differ by more than 10 % of a parameter range, rather than the best 10
+as they come, which for an optimizer are near-copies). Each cell is written to
+``<output>/combined/<name>/<cell>/ensemble/``, and the coverage and per-set
+scores of all the cells to ``results/combined_<name>_coverage.csv`` and
+``..._scores.csv``. From the command line:
+
+.. code-block:: bash
+
+   hydrobricks study combine my_study.yaml --across seed --how pooled --keep 10
 
 
 Using studies from Python
@@ -266,8 +370,10 @@ Section reference
 
 ``output``
    The study directory (default: ``study`` next to the study file). Holds
-   ``jobs/<job_id>/`` (each job's model outputs), ``results/`` (the JSON
-   records and ``scores.csv``) and ``cache/`` (shared across jobs).
+   ``jobs/<job_id>/`` (each job's model outputs, and its ensemble when it runs
+   one), ``results/`` (the JSON records, ``scores.csv``,
+   ``ensemble_scores.csv`` and ``ensemble_coverage.csv``) and ``cache/``
+   (shared across jobs).
 
 ``base``
    A project-configuration skeleton (see :ref:`project files
@@ -278,7 +384,14 @@ Section reference
 
 ``variants``
    Named config patches per dimension: ``variants.<dimension>.<name>`` is
-   deep-merged onto the base when the matrix selects ``<name>``.
+   deep-merged onto the base when the matrix selects ``<name>``. A patch can
+   touch any project section, including the model options and the
+   :ref:`actions <project-files-actions>`: e.g. comparing
+   :ref:`snow-to-ice methods <project-files-snow-to-ice>` (``none: {}``,
+   ``swat: {model: {options: {snow_ice_transformation:
+   transform:snow_ice_swat}}}``, ``yearly: {actions: {snow_to_ice: true}}``).
+   An action can be switched off over the base with ``false`` (e.g.
+   ``actions: {snow_to_ice: false}``).
 
 ``matrix``
    The dimensions (each a non-empty list of values) plus the optional
@@ -290,3 +403,7 @@ Section reference
    names) and ``transforms`` (:ref:`discharge transformations
    <discharge-transformations>` specifications). Defaults to the job's own
    calibration objective and transform.
+
+The ``base`` (or a variant patch) may also carry an ``ensemble`` section, which
+makes every job run its own :ref:`parameter ensemble
+<project-files-ensemble>`.

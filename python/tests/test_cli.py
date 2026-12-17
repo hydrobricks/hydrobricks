@@ -264,9 +264,27 @@ def test_cli_study_assess_ensemble(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "ensemble_scores.csv" in out
     assert "Score band on the validation period" in out
-    assert "inside the 5-95 % band on the validation period (nominal 0.90)" in out
+    assert "inside the 5-95 % band on the validation period" in out
     assert (tmp_path / "study" / "results" / "ensemble_scores.csv").exists()
     assert (tmp_path / "study" / "results" / "ensemble_coverage.csv").exists()
+
+
+def test_cli_study_combine(tmp_path, capsys):
+    """combine runs one ensemble out of the best set of each job."""
+    study_file = write_study_file(tmp_path)
+    assert main(["study", "run", str(study_file), "--all"]) == 0
+    capsys.readouterr()
+    args = ["study", "combine", str(study_file), "--across", "objective"]
+    assert main(args) == 0
+    out = capsys.readouterr().out
+    assert "Combined 'objective' (best) into 1 cell(s)" in out
+    assert "Coverage on the validation period" in out
+    assert (
+        tmp_path / "study" / "results" / "combined_best_objective_coverage.csv"
+    ).exists()
+
+    assert main([*args[:-1], "seed"]) == 1
+    assert "not a dimension of the study" in capsys.readouterr().err
 
 
 def test_cli_study_run_requires_job_or_all(tmp_path, capsys):

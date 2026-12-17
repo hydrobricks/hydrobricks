@@ -65,7 +65,7 @@ from hydrobricks.evaluation import (
 from hydrobricks.forcing import Forcing
 from hydrobricks.hydro_units import HydroUnits
 from hydrobricks.models.model import Model
-from hydrobricks.parameters import ParameterSet
+from hydrobricks.parameters import Parameter, ParameterSet
 from hydrobricks.periods import Period, Periods, evaluate_periods
 from hydrobricks.plotter import Plotter
 from hydrobricks.project import Project, load_project
@@ -91,6 +91,7 @@ except _metadata.PackageNotFoundError:  # Not installed (e.g. source tree on sys
 init()
 __all__ = (
     # Core classes
+    "Parameter",
     "ParameterSet",
     "HydroUnits",
     "Forcing",

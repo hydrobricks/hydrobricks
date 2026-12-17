@@ -439,7 +439,9 @@ class Socont(Model):
         transformed (optimizer / literature) value and maps it back to the internal
         ``[1/d]`` rate. The capacity ``A`` [mm] and the quickflow ``beta``
         [m^(4/3)/s] are defined identically to our internals, so they need no
-        transform. The second soil layer (``slow_reservoir_2``) is a hydrobricks
+        transform beyond the log scale both already have by default (see the
+        ``scale`` of :class:`~hydrobricks.parameters.ParamSpec`). The second soil
+        layer (``slow_reservoir_2``) is a hydrobricks
         extension with no reference counterpart; the same convention is applied for
         a consistent user-facing parameterization (and is skipped automatically when
         a single soil storage is used).
@@ -453,20 +455,18 @@ class Socont(Model):
             "slow_reservoir:lp": 0.5,
         }
         self.parameter_transforms = {
+            # A log up to a constant: the same scale as the response factor's
+            # default, expressed in the reference's units.
             "slow_reservoir:response_factor": (
                 lambda rf: math.log(rf / 24.0),  # real [1/d] -> lk = log(k[1/h])
                 lambda lk: 24.0 * math.exp(lk),  # lk -> real [1/d]
+                "log",
             ),
             "slow_reservoir_2:response_factor": (
                 lambda rf: math.log(rf / 24.0),
                 lambda lk: 24.0 * math.exp(lk),
+                "log",
             ),
-            # The quickflow reservoir's time constant scales with area / beta, so
-            # beta acts on a log scale: below ~3000 it shapes the hydrograph, above
-            # a threshold that grows with unit area (and flatness) the reservoir
-            # empties within the day and beta no longer matters. Searching it
-            # linearly over [100, 1e5] would spend nearly all draws on that plateau.
-            "surface_runoff:beta": (math.log, math.exp),
         }
 
     def _set_specific_options(self, kwargs: dict[str, Any]) -> None:

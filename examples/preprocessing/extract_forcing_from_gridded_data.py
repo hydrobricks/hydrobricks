@@ -77,7 +77,7 @@ t = forcing.data2D.data[0][0, :]
 
 plt.figure(figsize=(10, 6))
 plt.scatter(
-    catchment.hydro_units.hydro_units[("elevation", "m")],
+    catchment.hydro_units.get("elevation"),
     t,
     c="blue",
     label="Temperature",

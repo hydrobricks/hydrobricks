@@ -1233,15 +1233,12 @@ class GlacierEvolutionDeltaH:
                 reason="Catchment not initialized",
             )
 
-        if (
-            catchment.hydro_units is not None
-            and "elevation" in catchment.hydro_units.hydro_units.columns
-        ):
+        if catchment.hydro_units is not None and catchment.hydro_units.has("elevation"):
             hydro_units = catchment.hydro_units.hydro_units
 
             # Check that the catchment hydro units are consistent with the desired
             # elevation_bands_distance parameter
-            elevations = np.unique(np.sort(hydro_units["elevation"].values.ravel()))
+            elevations = np.unique(np.sort(hydro_units["elevation"].to_numpy()))
             steps = np.diff(elevations)
             hu_steps = np.min(steps)
             if hu_steps % elevation_bands_distance != 0:
@@ -1257,8 +1254,8 @@ class GlacierEvolutionDeltaH:
 
             # Discretize the DEM into elevation bands at the given distance, aligned
             # on the hydro unit bands so that no band straddles two units.
-            min_elevation = hydro_units["elevation"].min().values[0] - hu_steps / 2
-            max_elevation = hydro_units["elevation"].max().values[0] + hu_steps / 2
+            min_elevation = hydro_units["elevation"].min() - hu_steps / 2
+            max_elevation = hydro_units["elevation"].max() + hu_steps / 2
 
             # The hydro units may not span the whole DEM: a band merged into its
             # neighbour (min_unit_area) leaves no unit with its elevation. Extend the

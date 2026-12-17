@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import warnings
 from pathlib import Path
 from typing import ClassVar
 
@@ -10,13 +11,50 @@ import pandas as pd
 from hydrobricks._exceptions import DataError, DependencyError
 from hydrobricks._hydrobricks import SettingsBasin
 from hydrobricks._optional import HAS_NETCDF, Dataset
-from hydrobricks._units import (
-    Unit,
-    convert_unit_df,
-    get_unit_enum,
-    get_unit_from_df_column,
-)
+from hydrobricks._units import Unit, convert_unit, get_unit_enum
 from hydrobricks.land_covers import GENERIC_COVER_ALIASES
+
+#: The unit of a property without a physical unit (ids, classes, flags).
+NO_UNIT = "-"
+
+#: The unit each known property is stored in. A value given in another unit is
+#: converted when it is added (e.g. an area in km2 to m2); one given without a unit
+#: is taken to be in this unit already.
+STANDARD_UNITS: dict[str, str] = {
+    "id": NO_UNIT,
+    "subbasin": NO_UNIT,
+    "area": "m2",
+    "elevation": "m",
+    "elevation_min": "m",
+    "elevation_max": "m",
+    "elevation_mean": "m",
+    "slope": "deg",
+    "slope_min": "deg",
+    "slope_max": "deg",
+    "aspect": "deg",
+    "latitude": "deg",
+    "longitude": "deg",
+}
+
+
+def normalize_unit(unit: str | None) -> str:
+    """
+    The standard spelling of a unit (e.g. 'degrees' -> 'deg', 'km^2' -> 'km2').
+
+    A unit hydrobricks does not know is kept as given; None or an empty unit means
+    no unit ('-').
+    """
+    if unit is None:
+        return NO_UNIT
+    try:
+        unit_enum = get_unit_enum(str(unit))
+    except DataError:
+        return str(unit)
+    if unit_enum == Unit.NO_UNIT:
+        return NO_UNIT
+    if unit_enum == Unit.FRAC:
+        return "fraction"
+    return str(unit_enum)
 
 
 class HydroUnits:
@@ -31,6 +69,8 @@ class HydroUnits:
         List of land cover names. Default: ['open']
     data
         DataFrame containing the hydro units data.
+    units
+        The unit of each column of ``data`` (see :meth:`add_property`).
 
     Attributes
     ----------
@@ -38,8 +78,6 @@ class HydroUnits:
         List of land cover types. Default: ['open']
     land_cover_names : list[str]
         List of land cover names. Default: ['open']
-    hydro_units : pd.DataFrame
-        Dataframe containing the hydro units data.
     subbasins : pd.DataFrame | None
         The river network (one row per subbasin: ``id``, ``downstream``, optional
         ``name`` and property columns), set with :meth:`set_subbasins`. None when
@@ -57,6 +95,7 @@ class HydroUnits:
         land_cover_types: list[str] | None = None,
         land_cover_names: list[str] | None = None,
         data: pd.DataFrame | None = None,
+        units: dict[str, str] | None = None,
     ) -> None:
         """
         Initialize HydroUnits instance.
@@ -68,8 +107,15 @@ class HydroUnits:
         land_cover_names
             List of land cover display names. If None, defaults to ['open'].
         data
-            Pre-existing DataFrame with hydro units data.
-            If None, creates empty DataFrame.
+            Pre-existing DataFrame with hydro units data, with at least the 'area'
+            and 'elevation' columns. Its columns are either the property names,
+            with their units in ``units``, or (property, unit) pairs (the layout of
+            the CSV files). If None, creates empty hydro units.
+        units
+            The unit of each column of ``data``, when its columns are the property
+            names. A known property (area, elevation, slope, ...) without a unit is
+            taken to be in its standard unit (m2, m, deg, ...); another property
+            without a unit is dimensionless.
 
         Raises
         ------
@@ -89,13 +135,100 @@ class HydroUnits:
         self.land_cover_types: list[str] = land_cover_types
         self.land_cover_names: list[str] = land_cover_names
         self.subbasins: pd.DataFrame | None = None
-        land_cover_cols: list[tuple[str, str]] = []
-        for item in land_cover_names:
-            land_cover_cols.append((f"{self.FRACTION_PREFIX}{item}", "fraction"))
+        # The hydro units table, one column per property, and the unit of each.
+        self._data: pd.DataFrame = pd.DataFrame(
+            columns=[self.FRACTION_PREFIX + name for name in land_cover_names]
+        )
+        self._units: dict[str, str] = {
+            column: "fraction" for column in self._data.columns
+        }
         if data is not None:
-            self._set_units_data(data)
-        else:
-            self.hydro_units: pd.DataFrame = pd.DataFrame(columns=land_cover_cols)
+            self._set_units_data(data, units)
+
+    @property
+    def hydro_units(self) -> pd.DataFrame:
+        """
+        A copy of the hydro units table, one column per property (read-only).
+
+        Editing the copy does not change the hydro units: use :meth:`add_property`.
+        See :meth:`get` for the values of one property and :meth:`get_unit` for
+        its unit.
+        """
+        return self._data.copy()
+
+    def to_dataframe(self, with_units: bool = False) -> pd.DataFrame:
+        """
+        Return a copy of the hydro units table.
+
+        Parameters
+        ----------
+        with_units
+            If True, the columns are (property, unit) pairs, the layout of the CSV
+            files. Otherwise, the columns are the property names.
+
+        Returns
+        -------
+        pd.DataFrame
+            The table, one row per hydro unit.
+        """
+        df = self._data.copy()
+        if with_units:
+            df.columns = pd.MultiIndex.from_tuples(
+                [(column, self._units[column]) for column in df.columns],
+                names=["Property", "Unit"],
+            )
+        return df
+
+    def get(self, prop: str) -> np.ndarray:
+        """
+        Return the values of a property, one per hydro unit.
+
+        Parameters
+        ----------
+        prop
+            The property name (e.g. 'elevation', 'fraction-glacier').
+
+        Returns
+        -------
+        np.ndarray
+            A copy of the values, in the unit given by :meth:`get_unit`.
+        """
+        self._check_has(prop)
+        return self._data[prop].to_numpy(copy=True)
+
+    def get_unit(self, prop: str) -> str:
+        """
+        Return the unit of a property.
+
+        The known properties are stored in a standard unit (see
+        ``STANDARD_UNITS``): area in m2, elevations in m, slope, aspect and
+        coordinates in degrees. Fractions have the unit 'fraction', and a
+        dimensionless property '-'.
+
+        Parameters
+        ----------
+        prop
+            The property name.
+
+        Returns
+        -------
+        str
+            The unit.
+        """
+        self._check_has(prop)
+        return self._units[prop]
+
+    def get_units(self) -> dict[str, str]:
+        """Return the unit of every property, as {property: unit}."""
+        return dict(self._units)
+
+    def _check_has(self, prop: str) -> None:
+        if not self.has(prop):
+            raise DataError(
+                f'The hydro units have no "{prop}" property.',
+                data_type="hydro units",
+                reason="Missing property",
+            )
 
     def load_from_csv(
         self,
@@ -170,9 +303,6 @@ class HydroUnits:
                 other_columns[prop] = prop
         self._load_other_columns(file_content, other_columns)
 
-        # Convert area units to m2 if needed
-        self._convert_area_to_m2()
-
         # Finalize
         self.populate_bounded_instance()
 
@@ -228,7 +358,7 @@ class HydroUnits:
             DataFrame loaded from CSV with multi-level column headers.
         """
         vals, _ = self._get_column_values_unit("id", file_content)
-        self.add_property(("id", "-"), vals, set_first=True)
+        self._set_column("id", vals, NO_UNIT, set_first=True)
 
     def _load_elevation_column(
         self, file_content: pd.DataFrame, column_elevation: str | None
@@ -247,7 +377,7 @@ class HydroUnits:
             vals, unit = self._get_column_values_unit(column_elevation, file_content)
         else:
             vals, unit = self._get_column_values_unit("elevation", file_content)
-        self.add_property(("elevation", unit), vals)
+        self._set_column("elevation", vals, unit)
 
     def _load_area_data(
         self,
@@ -296,11 +426,11 @@ class HydroUnits:
                 reason="Missing required column",
             )
 
-        self.add_property(("area", unit), vals)
+        self._set_column("area", vals, unit)
 
         # Set the single land cover to 100% (defaults to the 'open' cover).
         idx = self.FRACTION_PREFIX + self.land_cover_names[0]
-        self.hydro_units[idx] = np.ones(len(self.hydro_units[("area", unit)]))
+        self._set_column(idx, np.ones(len(self._data)), "fraction")
 
     def _load_land_cover_areas(
         self, file_content: pd.DataFrame, columns_areas: dict[str, str]
@@ -355,22 +485,7 @@ class HydroUnits:
         if other_columns is not None:
             for prop, col in other_columns.items():
                 vals, unit = self._get_column_values_unit(col, file_content)
-                self.add_property((prop, unit), vals)
-
-    def _convert_area_to_m2(self) -> None:
-        """
-        Convert area units to m² if they are in a different unit.
-
-        Updates the hydro_units DataFrame by replacing the area column
-        with converted values in m².
-        """
-        if get_unit_from_df_column(self.hydro_units["area"]) != Unit.M2:
-            new_area = convert_unit_df(self.hydro_units["area"], Unit.M2)
-            area_idx = self.hydro_units.columns.get_loc("area")
-            self.hydro_units = self.hydro_units.drop(
-                columns=self.hydro_units.columns[area_idx]
-            )
-            self.hydro_units[("area", "m2")] = new_area
+                self._set_column(prop, vals, unit)
 
     def save_to_csv(self, path: str | Path) -> None:
         """
@@ -389,7 +504,7 @@ class HydroUnits:
         ValueError
             If no hydro units data is available.
         """
-        if self.hydro_units is None:
+        if len(self._data) == 0:
             raise DataError(
                 "No hydro units to save.",
                 data_type="hydro units",
@@ -397,7 +512,7 @@ class HydroUnits:
             )
 
         # Save to csv file with units in the header
-        self.hydro_units.to_csv(path, header=True, index=False)
+        self.to_dataframe(with_units=True).to_csv(path, header=True, index=False)
 
     def save_as(self, path: str) -> None:
         """
@@ -433,34 +548,32 @@ class HydroUnits:
         nc.land_cover_names = self.land_cover_names
 
         # Dimensions
-        nc.createDimension("hydro_units", len(self.hydro_units))
+        nc.createDimension("hydro_units", len(self._data))
 
         # Variables
         var_id = nc.createVariable("id", "int", ("hydro_units",))
-        var_id[:] = self.hydro_units["id"]
+        var_id[:] = self.get("id")
 
         var_area = nc.createVariable("area", "float32", ("hydro_units",))
-        var_area[:] = self.hydro_units["area"]
+        var_area[:] = self.get("area")
         var_area.units = "m2"
 
         var_elevation = nc.createVariable("elevation", "float32", ("hydro_units",))
-        var_elevation[:] = self.hydro_units["elevation"]
+        var_elevation[:] = self.get("elevation")
         var_elevation.units = "m"
 
         for cover_type, cover_name in zip(self.land_cover_types, self.land_cover_names):
             var_cover = nc.createVariable(cover_name, "float32", ("hydro_units",))
-            var_cover[:] = self.hydro_units[self.FRACTION_PREFIX + cover_name]
+            var_cover[:] = self.get(self.FRACTION_PREFIX + cover_name)
             var_cover.units = "fraction"
             var_cover.type = cover_type
 
         # The subbasin of each unit (1 everywhere without a network).
         var_subbasin = nc.createVariable(self.SUBBASIN_COLUMN, "int", ("hydro_units",))
         if self.has(self.SUBBASIN_COLUMN):
-            var_subbasin[:] = (
-                self.hydro_units[self.SUBBASIN_COLUMN].iloc[:, 0].astype(int).to_numpy()
-            )
+            var_subbasin[:] = self.get(self.SUBBASIN_COLUMN).astype(int)
         else:
-            var_subbasin[:] = np.ones(len(self.hydro_units), dtype=int)
+            var_subbasin[:] = np.ones(len(self._data), dtype=int)
         var_subbasin.long_name = "subbasin the hydro unit drains to"
 
         # The river network: the subbasin tree and the subbasin properties.
@@ -500,51 +613,57 @@ class HydroUnits:
         bool
             True if the property is present, False otherwise.
         """
-        return prop in self.hydro_units.columns
+        return prop in self._data.columns
 
     def get_ids(self) -> pd.Series:
         """
         Get the hydro unit ids.
         """
-        return self.hydro_units["id"]
+        return self._data["id"].copy()
 
     def add_property(
-        self, column_tuple: tuple[str, str], values: np.ndarray, set_first: bool = False
+        self,
+        name: str | tuple[str, str],
+        values: np.ndarray | list,
+        unit: str | None = None,
+        set_first: bool = False,
     ) -> None:
         """
-        Add a property to the hydro units.
+        Add a property to the hydro units, or replace it if it exists.
 
-        Adds a new column to the hydro_units DataFrame with the specified property
-        name, unit, and values. Can optionally insert as the first column.
+        A known property (see ``STANDARD_UNITS``) is converted to its standard unit
+        (e.g. an area in km2 is stored in m2); another property keeps the unit it
+        is given in, which the model converts when a process reads it.
 
         Parameters
         ----------
-        column_tuple
-            Tuple containing (property_name, unit_string). Example: ('elevation', 'm')
+        name
+            The property name (e.g. 'slope'). The former (name, unit) pair is still
+            accepted, but deprecated.
         values
-            Numpy array containing the property values for each hydro unit.
+            The values, one per hydro unit.
+        unit
+            The unit of the values (e.g. 'deg', 'mm'). None: the standard unit of a
+            known property, otherwise dimensionless ('-').
         set_first
-            If True, the property is added as the first column. Default: False
+            If True, a new property is added as the first column. Default: False
 
         Raises
         ------
-        ValueError
-            If values length doesn't match the number of hydro units.
+        DataError
+            If the values cannot be converted from the given unit to the standard
+            unit of the property.
         """
-        df = pd.DataFrame(
-            values,
-            columns=pd.MultiIndex.from_tuples(
-                [column_tuple], names=["Property", "Unit"]
-            ),
-        )
-
-        if self.hydro_units is None:
-            self.hydro_units = df
-        else:
-            if set_first:
-                self.hydro_units = pd.concat([df, self.hydro_units], axis=1)
-            else:
-                self.hydro_units = pd.concat([self.hydro_units, df], axis=1)
+        if isinstance(name, tuple):
+            warnings.warn(
+                "Passing a (name, unit) pair to HydroUnits.add_property is "
+                "deprecated; pass the name and the unit separately: "
+                f"add_property({name[0]!r}, values, unit={name[1]!r}).",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            name, unit = name
+        self._set_column(name, values, unit, set_first=set_first)
 
         # If the basin was already populated, refresh it so the new per-unit property
         # reaches the model (e.g. a spatial parameter added after discretization). Skip
@@ -552,6 +671,75 @@ class HydroUnits:
         # separately via set_connectivity); the caller must then re-populate explicitly.
         if self._basin_populated and self.settings.get_lateral_connection_count() == 0:
             self.populate_bounded_instance()
+
+    def remove_property(self, name: str) -> None:
+        """
+        Remove a property from the hydro units.
+
+        Parameters
+        ----------
+        name
+            The property name.
+        """
+        self._check_has(name)
+        self._data = self._data.drop(columns=name)
+        del self._units[name]
+
+    def _set_column(
+        self,
+        name: str,
+        values: np.ndarray | list | float,
+        unit: str | None,
+        set_first: bool = False,
+    ) -> None:
+        """Set a column (converted to the standard unit), without re-populating."""
+        unit, values = self._to_standard_unit(name, values, unit)
+        if np.ndim(values) > 0:
+            values = np.asarray(values)
+            if values.ndim > 1:
+                values = values.reshape(len(values), -1)[:, 0]
+            if len(self._data) == 0 and len(values) > 0:
+                # The first property sizes the table (the other columns are NaN).
+                self._data = self._data.reindex(range(len(values)))
+            if len(values) != len(self._data):
+                raise DataError(
+                    f'The property "{name}" has {len(values)} values for '
+                    f"{len(self._data)} hydro units.",
+                    data_type="hydro units",
+                    reason="Mismatched length",
+                )
+        if name in self._data.columns:
+            self._data[name] = values
+        elif set_first:
+            self._data.insert(0, name, values)
+        else:
+            self._data[name] = values
+        self._units[name] = unit
+
+    @classmethod
+    def _to_standard_unit(
+        cls, name: str, values: np.ndarray | list | float, unit: str | None
+    ) -> tuple[str, np.ndarray | list | float]:
+        """The unit a property is stored in, and its values in that unit."""
+        if name.startswith(cls.FRACTION_PREFIX):
+            return "fraction", values
+        standard = STANDARD_UNITS.get(name)
+        if standard is None:
+            # Kept as given: the model compares the unit strings when converting.
+            return (NO_UNIT if unit in (None, "") else str(unit)), values
+        unit = normalize_unit(unit)
+        if unit in (standard, NO_UNIT):
+            return standard, values
+        try:
+            values = convert_unit(np.asarray(values, dtype=float), unit, standard)
+        except DataError as error:
+            raise DataError(
+                f'The property "{name}" is given in {unit}, which cannot be '
+                f"converted to {standard}.",
+                data_type="hydro units",
+                reason="Unsupported unit",
+            ) from error
+        return standard, values
 
     def get_hydro_unit_count(self) -> int:
         """
@@ -561,7 +749,7 @@ class HydroUnits:
         -------
         Number of hydro units.
         """
-        return len(self.hydro_units)
+        return len(self._data)
 
     def check_land_cover_fractions_not_empty(self) -> None:
         """
@@ -578,13 +766,13 @@ class HydroUnits:
             (when multiple land cover types exist).
         """
         if len(self.land_cover_names) == 1:
-            key = self._fraction_column_key(self.land_cover_names[0])
-            self.hydro_units[key] = 1.0
+            key = self.FRACTION_PREFIX + self.land_cover_names[0]
+            self._set_column(key, 1.0, "fraction")
             return
 
         for cover_name in self.land_cover_names:
             field_name = self.FRACTION_PREFIX + cover_name
-            if self.hydro_units[field_name].isnull().values.any():
+            if self._data[field_name].isnull().any():
                 raise DataError(
                     f'The land cover "{cover_name}" contains NaN values.',
                     data_type="land cover",
@@ -602,9 +790,9 @@ class HydroUnits:
         # Set the generic soil cover fraction to 1 and the rest to 0
         for cover_name in self.land_cover_names:
             field_name = self.FRACTION_PREFIX + cover_name
-            self.hydro_units[(field_name, "fraction")] = 0.0
+            self._set_column(field_name, 0.0, "fraction")
         generic = self.FRACTION_PREFIX + self.get_generic_cover_name()
-        self.hydro_units[(generic, "fraction")] = 1.0
+        self._set_column(generic, 1.0, "fraction")
 
     #: Generic (soil-bearing) land cover aliases. 'open' is the canonical name; the
     #: others are accepted for backward compatibility. The generic cover absorbs the
@@ -655,7 +843,7 @@ class HydroUnits:
             )
         self.land_cover_names.append(name)
         self.land_cover_types.append(cover_type)
-        self.hydro_units[(self.FRACTION_PREFIX + name, "fraction")] = 0.0
+        self._set_column(self.FRACTION_PREFIX + name, 0.0, "fraction")
 
     def initialize_from_land_cover_change(
         self, land_cover_name: str, land_cover_change: pd.DataFrame
@@ -694,8 +882,8 @@ class HydroUnits:
             land_cover_area = row.iloc[1]
 
             # Get the hydro unit row
-            hu_idx = self.hydro_units[self.hydro_units[("id", "-")] == id].index[0]
-            hu_area = self.hydro_units.loc[hu_idx, ("area", "m2")]
+            hu_idx = self._data.index[self._data["id"] == id][0]
+            hu_area = self._data.at[hu_idx, "area"]
 
             # Compute the land cover fraction
             fraction = land_cover_area / hu_area
@@ -708,9 +896,9 @@ class HydroUnits:
 
             # Set the land cover fraction, taking the area from the generic (soil)
             # cover so the unit's fractions still sum to 1.
-            self.hydro_units.loc[hu_idx, (field_name, "fraction")] = fraction
-            self.hydro_units.loc[hu_idx, (open_name, "fraction")] -= fraction
-            open_fraction = self.hydro_units.loc[hu_idx, (open_name, "fraction")]
+            self._data.at[hu_idx, field_name] = fraction
+            self._data.at[hu_idx, open_name] -= fraction
+            open_fraction = self._data.at[hu_idx, open_name]
             if open_fraction < -1e-8:
                 raise DataError(
                     f"Initializing '{land_cover_name}' to fraction {fraction:.4g} "
@@ -741,46 +929,44 @@ class HydroUnits:
 
         # List properties to be set
         properties = []
-        for prop in self.hydro_units.columns.tolist():
-            if prop[0] in ["id", "area", "elevation", self.SUBBASIN_COLUMN]:
+        for prop in self._data.columns:
+            if prop in ["id", "area", "elevation", self.SUBBASIN_COLUMN]:
                 continue
-            if self.FRACTION_PREFIX in prop[0]:
+            if self.FRACTION_PREFIX in prop:
                 continue
             # The connectivity column (added by calculate_connectivity) holds a dict
             # per unit; it is applied separately via add_lateral_connection in
             # set_connectivity, so it is not a per-unit scalar property here.
-            if prop[0] == "connectivity":
+            if prop == "connectivity":
                 continue
-            properties.append(prop[0])
+            properties.append(prop)
 
-        # Sort the hydro units by decreasing elevation
-        hydro_units = self.hydro_units.sort_values(
-            by=("elevation", "m"), ascending=False
-        )
+        # Sort the hydro units by decreasing elevation, and read the columns once.
+        hydro_units = self._data.sort_values(by="elevation", ascending=False)
+        columns = {column: hydro_units[column].tolist() for column in hydro_units}
+        n_units = len(hydro_units)
+        subbasin_ids = columns.get(self.SUBBASIN_COLUMN, [1] * n_units)
 
-        has_subbasin = self.has(self.SUBBASIN_COLUMN)
-        for _, row in hydro_units.iterrows():
-            subbasin_id = 1
-            if has_subbasin:
-                subbasin_id = int(row[self.SUBBASIN_COLUMN].values[0])
+        for i in range(n_units):
+            unit_id = int(columns["id"][i])
             self.settings.add_hydro_unit(
-                int(row["id"].values[0]),
-                float(row["area"].values[0]),
-                float(row["elevation"].values[0]),
-                subbasin_id,
+                unit_id,
+                float(columns["area"][i]),
+                float(columns["elevation"][i]),
+                int(subbasin_ids[i]),
             )
             for prop in properties:
-                if isinstance(row[prop].values[0], str):
-                    self.settings.add_hydro_unit_property_str(prop, row[prop].values[0])
+                value = columns[prop][i]
+                if isinstance(value, str):
+                    self.settings.add_hydro_unit_property_str(prop, value)
                 else:
-                    unit = self._get_unit(row[prop])
                     self.settings.add_hydro_unit_property_double(
-                        prop, float(row[prop].values[0]), unit
+                        prop, float(value), self._units[prop]
                     )
             for cover_type, cover_name in zip(
                 self.land_cover_types, self.land_cover_names
             ):
-                fraction = float(row[self.FRACTION_PREFIX + cover_name].values[0])
+                fraction = float(columns[self.FRACTION_PREFIX + cover_name][i])
                 if np.isnan(fraction):
                     fraction = 0.0
                 # Snap tiny floating-point overshoots into [0, 1] (e.g. the generic
@@ -790,7 +976,6 @@ class HydroUnits:
                 elif 1 < fraction <= 1 + 1e-8:
                     fraction = 1.0
                 if not 0 <= fraction <= 1:
-                    unit_id = int(row[("id", "-")])
                     raise DataError(
                         f"Land cover '{cover_name}' fraction {fraction:.4g} for "
                         f"hydro unit {unit_id} is outside [0, 1]. The land-cover "
@@ -912,10 +1097,9 @@ class HydroUnits:
         outlet: its own units plus every upstream subbasin), in m². Without a
         declared network, the single subbasin 1 covers the catchment.
         """
-        areas = self.hydro_units["area"].iloc[:, 0].astype(float).to_numpy()
+        areas = self.get("area").astype(float)
         if self.has(self.SUBBASIN_COLUMN):
-            column = self.hydro_units[self.SUBBASIN_COLUMN].iloc[:, 0]
-            units_subbasin = column.astype(int).to_numpy()
+            units_subbasin = self.get(self.SUBBASIN_COLUMN).astype(int)
         else:
             units_subbasin = np.ones(len(areas), dtype=int)
         local = pd.Series(areas).groupby(units_subbasin).sum()
@@ -954,8 +1138,7 @@ class HydroUnits:
         if self.subbasins is not None:
             return [int(i) for i in self.subbasins["id"]]
         if self.has(self.SUBBASIN_COLUMN):
-            values = self.hydro_units[self.SUBBASIN_COLUMN].iloc[:, 0]
-            return sorted({int(v) for v in values})
+            return sorted({int(v) for v in self.get(self.SUBBASIN_COLUMN)})
         return [1]
 
     def set_connectivity(self, connectivity: pd.DataFrame | Path | str) -> None:
@@ -996,6 +1179,8 @@ class HydroUnits:
                 data_type="connectivity",
                 reason="Missing required columns",
             )
+
+        unit_ids = set(self.get("id").tolist())
 
         # Loop through the rows and set the connectivity to the basin settings
         for _, row in connectivity.iterrows():
@@ -1051,13 +1236,13 @@ class HydroUnits:
                         reason="Ratio exceeds maximum value",
                     )
 
-                if hydro_unit_id not in self.hydro_units[("id", "-")].values:
+                if hydro_unit_id not in unit_ids:
                     raise DataError(
                         f"Hydro unit {hydro_unit_id} not found in hydro units.",
                         data_type="connectivity",
                         reason="Undefined hydro unit",
                     )
-                if connected_unit_id not in self.hydro_units[("id", "-")].values:
+                if connected_unit_id not in unit_ids:
                     raise DataError(
                         f"Connected hydro unit {connected_unit_id} "
                         f"not found in hydro units.",
@@ -1125,24 +1310,6 @@ class HydroUnits:
         unit = col.columns.values[0]
         return col.values.flatten(), unit
 
-    @staticmethod
-    def _get_unit(prop: pd.Series) -> str:
-        """
-        Extract unit string from a pandas Series with multi-level index.
-
-        Parameters
-        ----------
-        prop
-            Pandas Series with multi-level index where the first level is
-            the unit string.
-
-        Returns
-        -------
-        str
-            The unit string from the series index.
-        """
-        return str(prop.index[0])
-
     def _check_land_cover_areas_match(self, columns_areas: dict[str, str]) -> None:
         """
         Validate that provided land cover area columns match defined land cover names.
@@ -1195,60 +1362,69 @@ class HydroUnits:
         # Normalize land covers
         fractions = area_values / area[:, None]
 
-        # Insert the results in the dataframe
-        self.hydro_units[("area", area_unit)] = area
+        # Insert the results in the table
+        self._set_column("area", area, area_unit)
         for idx, cover_name in enumerate(self.land_cover_names):
             field_name = self.FRACTION_PREFIX + cover_name
-            self.hydro_units[(field_name, "fraction")] = fractions[:, idx]
+            self._set_column(field_name, fractions[:, idx], "fraction")
 
-    def _set_units_data(self, data: pd.DataFrame) -> None:
+    def _set_units_data(
+        self, data: pd.DataFrame, units: dict[str, str] | None = None
+    ) -> None:
         """
         Set hydro units data from a pre-existing DataFrame.
 
-        Initializes the hydro_units DataFrame, validates required columns,
-        and populates land cover fractions and settings.
+        Stores the columns (converted to their standard units), validates the
+        required ones, and populates land cover fractions and settings.
 
         Parameters
         ----------
         data
             DataFrame with required columns 'area' and 'elevation'. If 'id' is
-            missing, it will be auto-generated.
+            missing, it will be auto-generated. Its columns are either the property
+            names or (property, unit) pairs.
+        units
+            The unit of each column, when the columns are the property names.
 
         Raises
         ------
-        AssertionError
-            If required columns ('area', 'elevation') are missing.
+        DataError
+            If required columns ('area', 'elevation') are missing, or a unit
+            cannot be converted.
         """
-        assert isinstance(data, pd.DataFrame)
-        assert "area" in data.columns
-        assert "elevation" in data.columns
+        if not isinstance(data, pd.DataFrame):
+            raise DataError(
+                "The hydro units data must be a pandas DataFrame.",
+                data_type="hydro units",
+                reason="Invalid data type",
+            )
 
-        multi = data.columns.nlevels > 1
-        if "id" not in data.columns:
-            data[("id", "-") if multi else "id"] = range(1, 1 + len(data))
+        if data.columns.nlevels > 1:
+            columns = [(str(col[0]), str(col[1])) for col in data.columns]
+        else:
+            units = units or {}
+            columns = [(str(col), units.get(str(col))) for col in data.columns]
 
-        self.hydro_units = data
-        cover_name = self.get_generic_cover_name()
-        key = (
-            self._fraction_column_key(cover_name)
-            if multi
-            else self.FRACTION_PREFIX + cover_name
-        )
-        self.hydro_units[key] = np.ones(len(self.hydro_units))
+        names = [name for name, _ in columns]
+        for required in ("area", "elevation"):
+            if required not in names:
+                raise DataError(
+                    f'The "{required}" column is required in the hydro units data.',
+                    data_type="hydro units",
+                    reason="Missing required column",
+                )
+
+        self._data = pd.DataFrame(index=range(len(data)))
+        self._units = {}
+        if "id" not in names:
+            self._set_column("id", np.arange(1, 1 + len(data)), NO_UNIT)
+        for position, (name, unit) in enumerate(columns):
+            self._set_column(name, data.iloc[:, position].to_numpy(), unit)
+
+        generic = self.FRACTION_PREFIX + self.get_generic_cover_name()
+        if generic not in self._data.columns:
+            self._set_column(generic, np.ones(len(self._data)), "fraction")
         self.populate_bounded_instance()
-
-    def _fraction_column_key(self, cover_name: str) -> tuple[str, str]:
-        """
-        Full (name, unit) key of a land cover fraction column.
-
-        Pandas 3.1 deprecates creating a column of a MultiIndex DataFrame from a
-        partial key: returns the existing column's key, or (name, 'fraction').
-        """
-        name = self.FRACTION_PREFIX + cover_name
-        for col in self.hydro_units.columns:
-            if col[0] == name:
-                return col
-        return name, "fraction"
 
     @staticmethod
     def _check_land_cover_definitions(

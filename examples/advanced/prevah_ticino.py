@@ -79,7 +79,7 @@ periods = project.periods
 
 def unit_column(name):
     """One value per hydro unit, from a column declared in hydro_units.columns."""
-    return hydro_units.hydro_units[name].to_numpy().flatten()
+    return hydro_units.get(name)
 
 
 # ---------------------------------------------------------------------------

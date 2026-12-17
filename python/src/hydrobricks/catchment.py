@@ -740,11 +740,7 @@ class Catchment:
 
         res_arr = np.array(res)
         # Extracting a property again replaces it (and its unit).
-        if self.hydro_units.has(name):
-            self.hydro_units.hydro_units = self.hydro_units.hydro_units.drop(
-                columns=name, level=0
-            )
-        self.hydro_units.add_property((name, unit), res_arr)
+        self.hydro_units.add_property(name, res_arr, unit)
 
         return res_arr
 
@@ -829,7 +825,7 @@ class Catchment:
                 reason="Not initialized",
             )
 
-        return len(self.hydro_units.hydro_units)
+        return self.hydro_units.get_hydro_unit_count()
 
     def get_hydro_units_elevations(self) -> np.ndarray:
         """
@@ -846,7 +842,7 @@ class Catchment:
                 reason="Not initialized",
             )
 
-        return self.hydro_units.hydro_units.elevation
+        return self.hydro_units.get("elevation")
 
     def get_hydro_units_attributes(self) -> HydroUnits:
         """
@@ -862,12 +858,12 @@ class Catchment:
         if self.topography.slope is None or self.topography.aspect is None:
             self.topography.calculate_slope_aspect()
 
-        if "id" not in self.hydro_units.hydro_units.columns:
+        if not self.hydro_units.has("id"):
             unit_ids = np.unique(self.map_unit_ids)
             unit_ids = unit_ids[unit_ids != 0]
-            self.hydro_units.add_property(("id", "-"), unit_ids, set_first=True)
+            self.hydro_units.add_property("id", unit_ids, "-", set_first=True)
         else:
-            unit_ids = self.hydro_units.hydro_units["id"].values.tolist()
+            unit_ids = self.hydro_units.get("id").tolist()
 
         # Hydro units created after the subbasins (e.g. from a unit raster) get their
         # subbasin; the discretization sets it itself.
@@ -918,16 +914,16 @@ class Catchment:
             res_lon.append(lon)
 
         if not self.hydro_units.has("elevation"):
-            self.hydro_units.add_property(("elevation", "m"), res_elevation)
-            self.hydro_units.add_property(("elevation_min", "m"), res_elevation_min)
-            self.hydro_units.add_property(("elevation_max", "m"), res_elevation_max)
+            self.hydro_units.add_property("elevation", res_elevation, "m")
+            self.hydro_units.add_property("elevation_min", res_elevation_min, "m")
+            self.hydro_units.add_property("elevation_max", res_elevation_max, "m")
 
-        self.hydro_units.add_property(("elevation_mean", "m"), res_elevation_mean)
-        self.hydro_units.add_property(("area", "m2"), res_area)
-        self.hydro_units.add_property(("slope", "deg"), res_slope)
-        self.hydro_units.add_property(("aspect", "deg"), res_aspect)
-        self.hydro_units.add_property(("latitude", "deg"), res_lat)
-        self.hydro_units.add_property(("longitude", "deg"), res_lon)
+        self.hydro_units.add_property("elevation_mean", res_elevation_mean, "m")
+        self.hydro_units.add_property("area", res_area, "m2")
+        self.hydro_units.add_property("slope", res_slope, "deg")
+        self.hydro_units.add_property("aspect", res_aspect, "deg")
+        self.hydro_units.add_property("latitude", res_lat, "deg")
+        self.hydro_units.add_property("longitude", res_lon, "deg")
 
         self.hydro_units.check_land_cover_fractions_not_empty()
 

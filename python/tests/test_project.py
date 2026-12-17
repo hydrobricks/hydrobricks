@@ -2088,3 +2088,26 @@ def test_project_prevah_section_is_for_prevah_only(tmp_path):
     with pytest.raises(hb.ConfigurationError) as excinfo:
         hb.load_project(config, base_dir=SITTER_DIR)
     assert "'prevah_unibe' model only" in str(excinfo.value)
+
+
+def test_calibration_scale_overrides_the_default_scale(tmp_path):
+    """A log-scaled range cannot reach 0 unless the scale is made linear."""
+    config = calibration_config(tmp_path)
+    config["parameters"]["k_slow_1"] = {"value": 0.01, "min": 0.0, "max": 0.5}
+    with pytest.raises(hb.ConfigurationError, match="log scale"):
+        hb.load_project(config, base_dir=SITTER_DIR)
+
+    config["calibration"]["scale"] = {"k_slow_1": "linear", "a_snow": "asinh"}
+    project = hb.load_project(config, base_dir=SITTER_DIR)
+    assert project.parameters.get_scale("k_slow_1") == "linear"
+    assert project.parameters.get_scale("a_snow") == "asinh"
+    assert project.parameters.get_scale("A") == "log"
+
+
+def test_calibration_scale_validation(tmp_path):
+    config = calibration_config(tmp_path)
+    config["calibration"]["scale"] = {"a_snow": "sqrt", "nope": "log"}
+    with pytest.raises(hb.ConfigurationError) as excinfo:
+        hb.load_project(config, base_dir=SITTER_DIR)
+    message = str(excinfo.value)
+    assert "calibration.scale.a_snow" in message

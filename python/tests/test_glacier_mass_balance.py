@@ -303,11 +303,12 @@ class _StubModel:
             cover_area / self._areas.sum()
         )
         ids = np.arange(1, len(self._areas) + 1)
-        self.spatial_structure = types.SimpleNamespace(
-            hydro_units=pd.DataFrame(
+        self.spatial_structure = hb.HydroUnits(
+            data=pd.DataFrame(
                 {
-                    ("id", "-"): ids,
-                    ("elevation", "m"): 2500.0 + 100.0 * np.arange(len(ids)),
+                    "id": ids,
+                    "area": self._areas,
+                    "elevation": 2500.0 + 100.0 * np.arange(len(ids)),
                 }
             )
         )

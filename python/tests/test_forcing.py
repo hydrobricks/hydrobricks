@@ -1044,3 +1044,84 @@ def test_apply_pet_nan_raises(forcing: hb.Forcing):
         forcing._apply_pet_computation(
             "Hargreaves", ["t", "tmin", "tmax", "lat"], lat=47.3
         )
+
+
+def _three_unit_forcing() -> hb.Forcing:
+    hydro_units = hb.HydroUnits(
+        data=pd.DataFrame(
+            {"area": [1.0, 1.0, 1.0], "elevation": [1000.0, 2000.0, 3000.0]}
+        )
+    )
+    forcing = hb.Forcing(hydro_units)
+    forcing.data1D.time = pd.Series(pd.date_range("2020-01-30", periods=4))
+    forcing.data1D.data = [np.array([10.0, 10.0, 20.0, 20.0])]
+    forcing.data1D.data_name = [forcing.Variable.P]
+    return forcing
+
+
+@pytest.mark.parametrize(
+    "ref_elevation, expected",
+    [
+        # Station below the threshold (1500 m): units below use gradient 1 from the
+        # station; units above get gradient 1 up to the threshold, then gradient 2.
+        (1000.0, [1.0, 1.25 * 1.05, 1.25 * 1.15]),
+        # Station above the threshold: gradient 2 from the station above it.
+        (2500.0, [1.0 + 0.5 * -1.5, 1.0 + 0.1 * -0.5, 1.0 + 0.1 * 0.5]),
+    ],
+)
+def test_spatialize_threshold_gradients(ref_elevation, expected):
+    forcing = _three_unit_forcing()
+    forcing._apply_spatialization_from_station_data(
+        "precipitation",
+        method="multiplicative_elevation_threshold_gradients",
+        ref_elevation=ref_elevation,
+        gradient=0.05,
+        gradient_2=0.01,
+        elevation_threshold=1500.0,
+    )
+    values = forcing.data2D.data[0]
+    assert values.shape == (4, 3)
+    np.testing.assert_allclose(values[0], 10.0 * np.array(expected))
+    np.testing.assert_allclose(values[2], 20.0 * np.array(expected))
+
+
+def test_spatialize_monthly_gradients_follow_the_month():
+    forcing = _three_unit_forcing()
+    gradients = [0.01 * (m + 1) for m in range(12)]  # January 0.01, February 0.02
+    forcing._apply_spatialization_from_station_data(
+        "precipitation",
+        method="additive_elevation_gradient",
+        ref_elevation=1000.0,
+        gradient=gradients,
+    )
+    values = forcing.data2D.data[0]
+    # 30-31 January, then 1-2 February.
+    np.testing.assert_allclose(values[0], [10.0, 10.1, 10.2])
+    np.testing.assert_allclose(values[2], [20.0, 20.2, 20.4])
+    with pytest.raises(hb.ConfigurationError):
+        forcing._apply_spatialization_from_station_data(
+            "precipitation",
+            method="additive_elevation_gradient",
+            ref_elevation=1000.0,
+            gradient=[0.1, 0.2],
+        )
+
+
+def test_fast_pyet_day_of_year_is_identical_and_restored():
+    if not hb.HAS_PYET:
+        return
+    import pyet.combination
+    import pyet.meteo_utils
+
+    from hydrobricks.forcing import _day_of_year, _fast_pyet_day_of_year
+
+    original = pyet.meteo_utils.day_of_year
+    index = pd.date_range("1999-12-25", "2001-01-05")  # with a leap year
+    expected = original(index)
+    with _fast_pyet_day_of_year():
+        with _fast_pyet_day_of_year():  # nested use keeps the patch
+            assert pyet.combination.day_of_year is _day_of_year
+        assert pyet.meteo_utils.day_of_year is _day_of_year
+        assert pyet.meteo_utils.day_of_year(index).equals(expected)
+    assert pyet.meteo_utils.day_of_year is original
+    assert pyet.combination.day_of_year is original

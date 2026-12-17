@@ -280,7 +280,7 @@ from hydrobricks.evaluation.discharge import DischargeObservations
 from hydrobricks.forcing import Forcing
 from hydrobricks.hydro_units import HydroUnits
 from hydrobricks.models.model import Model
-from hydrobricks.parameters import ParameterSet
+from hydrobricks.parameters import Parameter, ParameterSet
 from hydrobricks.periods import Period, Periods
 
 logger = logging.getLogger(__name__)
@@ -456,10 +456,10 @@ class Project:
         """
         if not self.parameters.is_valid():
             missing = []
-            for _, row in self.parameters.parameters.iterrows():
-                if row["value"] is not None:
+            for param in self.parameters:
+                if param.value is not None:
                     continue
-                missing.append(f"{_parameter_label(row)} {_parameter_range(row)}")
+                missing.append(f"{_parameter_label(param)} {_parameter_range(param)}")
             raise ConfigurationError(
                 "Some parameters have no value; add them to the 'parameters' "
                 "section of the project file or set them on project.parameters "
@@ -2273,6 +2273,36 @@ def _validate_calibration_link(section: dict, errors: list[str]) -> dict:
     return out
 
 
+def _validate_calibration_scale(section: dict, errors: list[str]) -> dict:
+    """Validate 'calibration.scale': {parameter: 'linear' | 'log' | 'asinh'}.
+
+    Overrides the space a parameter is sampled and calibrated in (by default
+    the one of its spec: log for positive ranges spanning two orders of
+    magnitude, see :class:`~hydrobricks.parameters.ParamSpec`).
+    """
+    from hydrobricks.parameters import SCALES
+
+    spec = section.get("scale")
+    if spec is None:
+        return {}
+    where = "calibration.scale"
+    if not isinstance(spec, dict):
+        errors.append(
+            f"{where}: expected a mapping of parameter to its scale "
+            f"({', '.join(SCALES)}), e.g. {{k_slow_1: linear}}."
+        )
+        return {}
+    out = {}
+    for name, scale in spec.items():
+        if scale not in SCALES:
+            errors.append(
+                f"{where}.{name}: expected one of {', '.join(SCALES)}, got {scale!r}."
+            )
+            continue
+        out[str(name)] = str(scale)
+    return out
+
+
 def _validate_calibration(config: dict, errors: list[str]) -> dict | None:
     """Validate the calibration section (how to calibrate the parameters)."""
     section = config.get("calibration")
@@ -2294,6 +2324,7 @@ def _validate_calibration(config: dict, errors: list[str]) -> dict | None:
         "options",
         "seed",
         "link",
+        "scale",
     }
     _check_keys(section, valid, "calibration", errors)
 
@@ -2307,6 +2338,7 @@ def _validate_calibration(config: dict, errors: list[str]) -> dict | None:
         "options": _validate_calibration_options(section, errors),
         "seed": section.get("seed"),
         "link": _validate_calibration_link(section, errors),
+        "scale": _validate_calibration_scale(section, errors),
     }
     if out["seed"] is not None and not isinstance(out["seed"], int):
         errors.append(f"calibration.seed: expected an integer, got {out['seed']!r}.")
@@ -2925,11 +2957,9 @@ def _apply_prevah_tables(
 
     awc = depth = None
     if spec["available_water_content"] is not None:
-        awc = hydro_units.hydro_units[spec["available_water_content"]].to_numpy()
-        awc = awc.astype(float).ravel()
+        awc = hydro_units.get(spec["available_water_content"]).astype(float)
     if spec["soil_depth"] is not None:
-        depth = hydro_units.hydro_units[spec["soil_depth"]].to_numpy()
-        depth = depth.astype(float).ravel()
+        depth = hydro_units.get(spec["soil_depth"]).astype(float)
 
     soil_covers = []
     for name, cover_type in zip(model.land_cover_names, model.land_cover_types):
@@ -3103,18 +3133,17 @@ def _validate_network_checks(cfg: dict, errors: list[str]) -> None:
             )
 
 
-def _parameter_label(row: pd.Series) -> str:
-    aliases = row["aliases"]
-    if aliases:
-        return aliases[0]
-    component = row["component"]
+def _parameter_label(param: Parameter) -> str:
+    if param.aliases:
+        return param.aliases[0]
+    component = param.component
     if isinstance(component, list):
         component = "/".join(component)
-    return f"{component}:{row['name']}"
+    return f"{component}:{param.name}"
 
 
-def _parameter_range(row: pd.Series) -> str:
-    return f"[{row['min']}..{row['max']}]"
+def _parameter_range(param: Parameter) -> str:
+    return f"[{param.min}..{param.max}]"
 
 
 def _check_parameter_names(
@@ -3125,11 +3154,10 @@ def _check_parameter_names(
 ) -> None:
     known: set[str] = set()
     labels = []
-    for _, row in parameter_set.get_model_parameters().iterrows():
-        known.add(f"{row['component']}:{row['name']}")
-        for alias in row["aliases"] or []:
-            known.add(alias)
-        labels.append(f"{_parameter_label(row)} {_parameter_range(row)}")
+    for param in parameter_set.get_model_parameters():
+        known.add(f"{param.component}:{param.name}")
+        known.update(param.aliases)
+        labels.append(f"{_parameter_label(param)} {_parameter_range(param)}")
     for name in values:
         if not parameter_set.has(name):
             errors.append(
@@ -3496,6 +3524,11 @@ def _build_project(
     if link:
         names = [n for pair in link.items() for n in pair]
         _check_parameter_names(parameter_set, names, errors, section="calibration.link")
+    scales = calibration.get("scale") if calibration is not None else None
+    if scales:
+        _check_parameter_names(
+            parameter_set, list(scales), errors, section="calibration.scale"
+        )
     if calibration is not None and calibration["parameters"]:
         _check_parameter_names(
             parameter_set,
@@ -3504,12 +3537,21 @@ def _build_project(
             section="calibration.parameters",
         )
     _raise_if_errors(errors, path)
+    scales = scales or {}
+    # A linear scale before the ranges (it lets a range reach down to 0), the
+    # others after (a log scale checks the final minimum).
+    for name, scale in scales.items():
+        if scale == "linear":
+            parameter_set.set_scale(name, scale)
     if cfg["parameters"]:
         # Widen the ranges first: a value from a published set can sit outside the
         # default range of the model, and set_values would refuse it.
         for name, (minimum, maximum) in cfg["parameter_ranges"].items():
             parameter_set.change_range(name, minimum, maximum)
         parameter_set.set_values(cfg["parameters"])
+    for name, scale in scales.items():
+        if scale != "linear":
+            parameter_set.set_scale(name, scale)
     for name, prop in cfg["parameter_properties"].items():
         parameter_set.set_spatial(name, prop)
     if link:

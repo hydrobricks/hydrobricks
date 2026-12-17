@@ -39,9 +39,9 @@ def _load_units(path: Path) -> hb.HydroUnits:
 
 
 def _split_units(hydro_units: hb.HydroUnits) -> None:
-    ids = hydro_units.hydro_units["id"].iloc[:, 0].to_numpy()
+    ids = hydro_units.hydro_units["id"].to_numpy()
     subbasin = np.where(ids >= _UPSTREAM_MIN_ID, 2, 1)
-    hydro_units.add_property(("subbasin", "-"), subbasin)
+    hydro_units.add_property("subbasin", subbasin, "-")
     hydro_units.set_subbasins(
         pd.DataFrame(
             {
@@ -206,8 +206,8 @@ def test_results_file_has_the_subbasin_dimension(runs):
 
 def _split_units_with_reaches(length_m: float) -> hb.HydroUnits:
     hydro_units = _load_units(STGALLEN_HUS)
-    ids = hydro_units.hydro_units["id"].iloc[:, 0].to_numpy()
-    hydro_units.add_property(("subbasin", "-"), np.where(ids >= _UPSTREAM_MIN_ID, 2, 1))
+    ids = hydro_units.hydro_units["id"].to_numpy()
+    hydro_units.add_property("subbasin", np.where(ids >= _UPSTREAM_MIN_ID, 2, 1), "-")
     hydro_units.set_subbasins(
         pd.DataFrame(
             {
@@ -616,8 +616,8 @@ def test_glacier_free_subbasin_carries_no_glacier_reservoir(tmp_path):
 def _split_units_with_geometry(length_m: float = 86400.0) -> hb.HydroUnits:
     """The split Sitter with the full reach geometry the physical schemes need."""
     hydro_units = _load_units(STGALLEN_HUS)
-    ids = hydro_units.hydro_units["id"].iloc[:, 0].to_numpy()
-    hydro_units.add_property(("subbasin", "-"), np.where(ids >= _UPSTREAM_MIN_ID, 2, 1))
+    ids = hydro_units.hydro_units["id"].to_numpy()
+    hydro_units.add_property("subbasin", np.where(ids >= _UPSTREAM_MIN_ID, 2, 1), "-")
     hydro_units.set_subbasins(
         pd.DataFrame(
             {

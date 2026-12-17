@@ -194,13 +194,11 @@ def _run_fc(
     hu_csv.write_text("\n".join(lines) + "\n")
     hydro_units.load_from_csv(hu_csv, column_elevation="elevation", column_area="area")
     if fc_spatial is not None:
-        hydro_units.add_property(("fc", "mm"), np.array(fc_spatial, dtype=float))
+        hydro_units.add_property("fc", np.array(fc_spatial, dtype=float), "mm")
     if fc_spatial_monthly is not None:
         monthly = np.array(fc_spatial_monthly, dtype=float)  # (n_units, 12)
         for month in range(12):
-            hydro_units.add_property(
-                (_FC_MONTHLY_PROPS[month], "mm"), monthly[:, month]
-            )
+            hydro_units.add_property(_FC_MONTHLY_PROPS[month], monthly[:, month], "mm")
     forcing = _load_forcing(
         hydro_units, _meteo_csv_seasonal(tmp_path, n_days, 5.0, 1.5)
     )
@@ -2041,10 +2039,9 @@ def test_prevah_storage_ranges_and_constraints():
         "k_gw1": (0.01, 0.15),
         "k_gw2": (0.001, 0.03),
     }
-    df = parameters.parameters
     for name, (low, high) in expected.items():
-        row = df.loc[parameters._get_parameter_index(name)]
-        assert (row["min"], row["max"]) == (low, high), name
+        param = parameters.get_parameter(name)
+        assert (param.min, param.max) == (low, high), name
     # k_gw3 is not ordered against k_gw2: PREVAH calibrations put it either side.
     assert ["k_gw3", "<", "k_gw2"] not in parameters.constraints
     assert ["k_gw2", "<", "k_gw1"] in parameters.constraints
@@ -2057,7 +2054,6 @@ def test_prevah_storage_ranges_and_constraints():
 def test_temperature_index_melt_factor_is_strictly_positive():
     # Without a positive melt factor, snow can pile up indefinitely.
     parameters = models.PrevahUniBE().generate_parameters()
-    row = parameters.parameters.loc[parameters._get_parameter_index("melt_factor")]
-    assert row["min"] == 0.5
+    assert parameters.get_parameter("melt_factor").min == 0.5
     with pytest.raises(hb.ConfigurationError):
         parameters.set_values({"melt_factor": 0.1})

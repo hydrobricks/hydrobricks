@@ -25,14 +25,14 @@ def test_define_parameter():
         max_val=10,
         mandatory=False,
     )
-    assert parameter_set.parameters.loc[0].at["component"] == "snowpack"
-    assert parameter_set.parameters.loc[0].at["name"] == "degree_day_factor"
-    assert parameter_set.parameters.loc[0].at["unit"] == "mm/d"
-    assert parameter_set.parameters.loc[0].at["aliases"] == ["a_snow", "sdd"]
-    assert parameter_set.parameters.loc[0].at["min"] == 0
-    assert parameter_set.parameters.loc[0].at["max"] == 10
-    assert not parameter_set.parameters.loc[0].at["mandatory"]
-    assert parameter_set.parameters.loc[0].at["value"] is None
+    assert list(parameter_set)[0].component == "snowpack"
+    assert list(parameter_set)[0].name == "degree_day_factor"
+    assert list(parameter_set)[0].unit == "mm/d"
+    assert list(parameter_set)[0].aliases == ["a_snow", "sdd"]
+    assert list(parameter_set)[0].min == 0
+    assert list(parameter_set)[0].max == 10
+    assert not list(parameter_set)[0].mandatory
+    assert list(parameter_set)[0].value is None
 
 
 def test_set_monthly_values():
@@ -180,9 +180,9 @@ def test_set_monthly_values_rejects_a_spatial_monthly_parameter():
 def _hydro_units_with(properties):
     """Two hydro units carrying the given per-unit properties."""
     hydro_units = hb.HydroUnits()
-    hydro_units.add_property(("area", "m2"), np.array([1e6, 1e6]), set_first=True)
+    hydro_units.add_property("area", np.array([1e6, 1e6]), "m2", set_first=True)
     for name, values in properties.items():
-        hydro_units.add_property((name, "mm"), np.array(values, dtype=float))
+        hydro_units.add_property(name, np.array(values, dtype=float), "mm")
     return hydro_units
 
 
@@ -270,8 +270,8 @@ def test_define_parameter_with_list():
         min_val=[0, 1, 2, 3],
         max_val=[10, 11, 12, 13],
     )
-    assert parameter_set.parameters.loc[0].at["min"] == [0, 1, 2, 3]
-    assert parameter_set.parameters.loc[0].at["max"] == [10, 11, 12, 13]
+    assert list(parameter_set)[0].min == [0, 1, 2, 3]
+    assert list(parameter_set)[0].max == [10, 11, 12, 13]
 
 
 def test_define_parameter_with_list_after_float():
@@ -285,8 +285,8 @@ def test_define_parameter_with_list_after_float():
         min_val=[0, 1, 2, 3],
         max_val=[10, 11, 12, 13],
     )
-    assert parameter_set.parameters.loc[1].at["min"] == [0, 1, 2, 3]
-    assert parameter_set.parameters.loc[1].at["max"] == [10, 11, 12, 13]
+    assert list(parameter_set)[1].min == [0, 1, 2, 3]
+    assert list(parameter_set)[1].max == [10, 11, 12, 13]
 
 
 def test_define_parameter_min_max_mismatch_types():
@@ -359,9 +359,9 @@ def test_define_parameter_nb_rows_is_correct():
         max_val=5,
         mandatory=False,
     )
-    assert len(parameter_set.parameters) == 2
-    assert parameter_set.parameters.loc[0].at["aliases"] == ["x", "y"]
-    assert parameter_set.parameters.loc[1].at["aliases"] == ["z"]
+    assert len(list(parameter_set)) == 2
+    assert list(parameter_set)[0].aliases == ["x", "y"]
+    assert list(parameter_set)[1].aliases == ["z"]
 
 
 def test_define_parameter_use_default():
@@ -375,7 +375,7 @@ def test_define_parameter_use_default():
         max_val=10,
         mandatory=False,
     )
-    assert parameter_set.parameters.loc[0].at["value"] == 3
+    assert list(parameter_set)[0].value == 3
 
 
 def test_define_parameter_use_default_with_list():
@@ -387,7 +387,7 @@ def test_define_parameter_use_default_with_list():
         default=[3, 4, 5],
         mandatory=False,
     )
-    assert parameter_set.parameters.loc[0].at["value"] == [3, 4, 5]
+    assert list(parameter_set)[0].value == [3, 4, 5]
 
 
 def test_define_parameter_not_using_default_if_mandatory():
@@ -401,7 +401,7 @@ def test_define_parameter_not_using_default_if_mandatory():
         max_val=10,
         mandatory=True,
     )
-    assert parameter_set.parameters.loc[0].at["value"] is None
+    assert list(parameter_set)[0].value is None
 
 
 def test_define_parameter_alias_already_used():
@@ -678,8 +678,8 @@ def test_get_model_only_parameters(parameter_set: hb.ParameterSet):
 
 def test_change_parameter_range(parameter_set: hb.ParameterSet):
     parameter_set.change_range("a_snow", 2, 8)
-    assert parameter_set.parameters.loc[0].at["min"] == 2
-    assert parameter_set.parameters.loc[0].at["max"] == 8
+    assert list(parameter_set)[0].min == 2
+    assert list(parameter_set)[0].max == 8
 
 
 @pytest.fixture
@@ -950,3 +950,188 @@ def test_relinking_replaces_previous_link():
     parameter_set.link_parameter("slz3:response_factor", "k_a", factor=0.25)
     parameter_set.set_values({"k_a": 0.8})
     assert parameter_set.get("k_b") == pytest.approx(0.2)
+
+
+# --------------------------------------------------------------------------- #
+# Sampling scales
+# --------------------------------------------------------------------------- #
+def _all_param_specs():
+    from hydrobricks import parameters as module
+
+    specs = []
+    for spec_list in module.PROCESS_PARAM_SPECS.values():
+        specs.extend(spec_list)
+    for spec_list in module.CHANNEL_ROUTING_PARAM_SPECS.values():
+        specs.extend(spec_list)
+    specs.extend(module.BRICK_PARAM_SPECS.values())
+    return specs
+
+
+def test_param_specs_follow_the_log_scale_rule():
+    """Positive ranges spanning two orders of magnitude are on a log scale."""
+    from hydrobricks.parameters import LOG_SCALE_RATIO, SCALES
+
+    for spec in _all_param_specs():
+        assert spec.scale in SCALES, spec.name
+        low, high = spec.min, spec.max
+        if isinstance(low, list) or low is None or high is None:
+            assert spec.scale == "linear", spec.name
+            continue
+        if spec.scale == "log":
+            assert low > 0, f"{spec.name}: a log scale needs a positive minimum"
+        if low > 0 and high / low >= LOG_SCALE_RATIO:
+            assert spec.scale == "log", f"{spec.name} [{low}, {high}] is not log"
+
+
+def _log_scaled_parameter_set():
+    parameter_set = hb.ParameterSet()
+    parameter_set.define_parameter(
+        component="slow_reservoir",
+        name="response_factor",
+        aliases=["k"],
+        min_val=0.0001,
+        max_val=1,
+        scale="log",
+    )
+    return parameter_set
+
+
+def test_define_parameter_on_a_log_scale_samples_in_log_space():
+    pytest.importorskip("spotpy")
+    parameter_set = _log_scaled_parameter_set()
+    assert parameter_set.get_scale("k") == "log"
+    parameter_set.allow_changing = ["k"]
+    (param,) = parameter_set.get_for_spotpy()
+    # spotpy rounds its bounds.
+    assert param.minbound == pytest.approx(math.log(0.0001), abs=0.01)
+    assert param.maxbound == pytest.approx(0.0, abs=0.01)
+
+
+def test_define_parameter_log_scale_falls_back_to_linear_from_zero():
+    parameter_set = hb.ParameterSet()
+    parameter_set.define_parameter(
+        component="canopy", name="capacity", min_val=0, max_val=10, scale="log"
+    )
+    assert parameter_set.get_scale("canopy:capacity") == "linear"
+
+
+def test_change_range_down_to_zero_needs_a_linear_scale():
+    parameter_set = _log_scaled_parameter_set()
+    with pytest.raises(hb.ConfigurationError, match="log scale"):
+        parameter_set.change_range("k", 0, 1)
+    parameter_set.set_scale("k", "linear")
+    parameter_set.change_range("k", 0, 1)
+    assert parameter_set.get_scale("k") == "linear"
+    assert parameter_set.get_transform("k") is None
+
+
+def test_set_scale_checks_the_scale_and_the_range():
+    parameter_set = hb.ParameterSet()
+    parameter_set.define_parameter(
+        component="snowpack", name="degree_day_factor", min_val=0, max_val=10
+    )
+    assert parameter_set.get_scale("snowpack:degree_day_factor") == "linear"
+    with pytest.raises(hb.ConfigurationError, match="does not fit"):
+        parameter_set.set_scale("snowpack:degree_day_factor", "log")
+    with pytest.raises(hb.ConfigurationError, match="Unknown parameter scale"):
+        parameter_set.set_scale("snowpack:degree_day_factor", "sqrt")
+    parameter_set.set_scale("snowpack:degree_day_factor", "asinh")
+    assert parameter_set.get_scale("snowpack:degree_day_factor") == "asinh"
+
+
+def test_models_share_the_scale_of_a_kind_of_parameter():
+    """The same kind of parameter is on the same scale in every model."""
+    socont = hb.models.Socont(soil_storage_nb=2).generate_parameters()
+    hbv = hb.models.HBV96().generate_parameters()
+    for name in ("k_slow_1", "k_slow_2", "beta", "A"):
+        assert socont.get_scale(name) == "log", name
+    for name in ("k_uz", "k_lz", "fc"):
+        assert hbv.get_scale(name) == "log", name
+    assert socont.get_scale("a_snow") == "linear"
+    # The Socont response factors keep the reference formulation, a log of the
+    # rate in 1/h.
+    socont.set_values({"k_slow_1": 0.24})
+    assert socont.get_transformed("k_slow_1") == pytest.approx(math.log(0.01))
+
+
+def test_get_parameter_by_alias_or_full_name():
+    parameter_set = hb.ParameterSet()
+    parameter_set.define_parameter(
+        component="snowpack", name="melt_factor", aliases=["dd"], min_val=0, max_val=9
+    )
+    param = parameter_set.get_parameter("DD")  # case-insensitive
+    assert param is parameter_set.get_parameter("snowpack:melt_factor")
+    assert isinstance(param, hb.Parameter)
+    assert param.full_name == "snowpack:melt_factor"
+    assert (param.min, param.max) == (0, 9)
+    with pytest.raises(hb.ConfigurationError):
+        parameter_set.get_parameter("unknown")
+
+
+def test_added_alias_is_found():
+    parameter_set = hb.ParameterSet()
+    parameter_set.define_parameter(component="snowpack", name="melt_factor")
+    parameter_set.add_aliases("snowpack:melt_factor", "MF")
+    assert parameter_set.has("mf")
+    assert parameter_set.get_parameter("mf").aliases == ["MF"]
+
+
+def test_single_alias_string_is_one_alias():
+    parameter_set = hb.ParameterSet()
+    parameter_set.define_parameter(
+        component="snowpack", name="melt_factor", aliases="dd"
+    )
+    assert parameter_set.get_parameter("dd").aliases == ["dd"]
+    assert not parameter_set.has("d")
+
+
+def test_default_list_is_not_shared_with_the_value():
+    parameter_set = hb.ParameterSet()
+    parameter_set.define_parameter(
+        component="snowpack",
+        name="melt_factor",
+        aliases=["dd"],
+        min_val=[0, 0],
+        max_val=[5, 5],
+        default=[1, 2],
+        mandatory=False,
+    )
+    parameter_set.set_random_values(["dd"])
+    assert parameter_set.get_parameter("dd").default == [1, 2]
+
+
+def test_set_random_values_returns_the_values():
+    parameter_set = hb.ParameterSet()
+    parameter_set.define_parameter(
+        component="snowpack", name="melt_factor", aliases=["dd"], min_val=0, max_val=10
+    )
+    assigned = parameter_set.set_random_values(["dd"])
+    assert assigned == {"dd": parameter_set.get("dd")}
+
+
+def test_to_dataframe_is_a_snapshot(parameter_set: hb.ParameterSet):
+    table = parameter_set.to_dataframe()
+    assert list(table.columns) == list(hb.parameters.PARAMETER_FIELDS)
+    assert len(table) == len(list(parameter_set))
+    assert table.loc[0, "aliases"] == list(parameter_set)[0].aliases
+    # Editing the table leaves the set untouched.
+    table.loc[0, "min"] = -100
+    table.loc[0, "aliases"].append("other")
+    assert list(parameter_set)[0].min != -100
+    assert not parameter_set.has("other")
+    # The legacy attribute gives the same table.
+    assert parameter_set.parameters.equals(parameter_set.to_dataframe())
+
+
+def test_copy_and_pickle_keep_the_lookup(parameter_set: hb.ParameterSet):
+    import copy
+    import pickle
+
+    parameter_set.set_values({"a_snow": 3})
+    for clone in (
+        copy.deepcopy(parameter_set),
+        pickle.loads(pickle.dumps(parameter_set)),
+    ):
+        clone.set_values({"a_snow": 4})
+        assert clone.get("a_snow") == 4
+        assert parameter_set.get("a_snow") == 3

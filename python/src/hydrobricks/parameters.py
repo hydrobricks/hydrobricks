@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import logging
+import math
 import random
-from dataclasses import dataclass
-from typing import Callable, Hashable
+from dataclasses import dataclass, field
+from typing import Any, Callable, Iterator
 
 import numpy as np
 import pandas as pd
@@ -18,9 +19,29 @@ from hydrobricks._utils import dump_config_file
 logger = logging.getLogger(__name__)
 
 
+#: The scales a parameter can be sampled and calibrated on.
+SCALES = ("linear", "log", "asinh")
+
+#: A positive range spanning at least this ratio (max / min, two orders of
+#: magnitude) is sampled on a log scale: see :class:`ParamSpec`.
+LOG_SCALE_RATIO = 100.0
+
+
 @dataclass(frozen=True)
 class ParamSpec:
-    """Static specification for a parameter."""
+    """Static specification for a parameter.
+
+    ``scale`` is the space the parameter is sampled and calibrated in:
+    ``'linear'`` (the default), ``'log'`` or ``'asinh'``. The rule, checked by the
+    tests on every spec: a parameter whose range is positive and spans at least two
+    orders of magnitude (``max / min >= LOG_SCALE_RATIO``) - rate constants,
+    capacities, conductivities - is on a log scale, so the samplers draw as many
+    values per decade instead of nearly all of them in the top one. ``'asinh'``
+    is for a parameter that changes sign over a wide range (log-like away from
+    zero, defined at zero). A model can still replace the scale with its own
+    transform (e.g. a literature formulation); a user can change it with
+    :meth:`ParameterSet.set_scale`.
+    """
 
     name: str
     unit: str | None = None
@@ -29,6 +50,7 @@ class ParamSpec:
     max: float | list[float] | None = None
     default: float | list[float] | None = None
     mandatory: bool = True
+    scale: str = "linear"
 
     def to_kwargs(self) -> dict:
         # Return a dict suitable to unpack into define_parameter (excluding component)
@@ -40,6 +62,7 @@ class ParamSpec:
             "max_val": self.max,
             "default": self.default,
             "mandatory": self.mandatory,
+            "scale": self.scale,
         }
 
 
@@ -54,10 +77,85 @@ class ParameterTransform:
     formulation when that differs from our internal implementation.
 
     Both functions must be monotonic so that range bounds map consistently.
+    ``scale`` names the kind of transform (``'log'``, ``'asinh'``), or is
+    ``'custom'`` for any other.
     """
 
     to_transformed: Callable[[float], float]  # real -> transformed
     to_real: Callable[[float], float]  # transformed -> real
+    scale: str = "custom"
+
+    @classmethod
+    def for_scale(cls, scale: str) -> ParameterTransform | None:
+        """The transform of a named scale (None for ``'linear'``)."""
+        if scale == "linear":
+            return None
+        if scale == "log":
+            return cls(math.log, math.exp, scale="log")
+        if scale == "asinh":
+            return cls(math.asinh, math.sinh, scale="asinh")
+        raise ConfigurationError(
+            f"Unknown parameter scale '{scale}'; expected one of "
+            f"{', '.join(SCALES)}.",
+            item_name="scale",
+            item_value=scale,
+            reason="Invalid scale",
+        )
+
+
+#: The fields of a :class:`Parameter`, in the column order of
+#: :meth:`ParameterSet.to_dataframe`.
+PARAMETER_FIELDS = (
+    "component",
+    "name",
+    "unit",
+    "aliases",
+    "value",
+    "min",
+    "max",
+    "default",
+    "mandatory",
+    "prior",
+    "transform",
+)
+
+
+@dataclass
+class Parameter:
+    """One parameter of a :class:`ParameterSet`.
+
+    The value, bounds and default are either scalars or lists of the same length
+    (one entry per element, e.g. a parameter with a value per glacier). ``value``
+    is the real value the C++ engine uses; ``transform`` maps it to the space the
+    parameter is sampled and calibrated in. Change a parameter through the methods
+    of its :class:`ParameterSet` (``set_values``, ``change_range``, ...), which
+    check the values and keep the name lookup up to date.
+    """
+
+    component: str | list[str]
+    name: str
+    unit: str | None = None
+    aliases: list[str] = field(default_factory=list)
+    value: float | list[float] | None = None
+    min: float | list[float] | None = None
+    max: float | list[float] | None = None
+    default: float | list[float] | None = None
+    mandatory: bool = True
+    prior: Any = None  # a spotpy.parameter, in optimizer space
+    transform: ParameterTransform | None = None
+
+    @property
+    def full_name(self) -> str:
+        """The ``component:name`` identifier (e.g. ``slow_reservoir:capacity``)."""
+        component = self.component
+        if isinstance(component, (list, tuple)):
+            component = ",".join(component)
+        return f"{component}:{self.name}"
+
+    @property
+    def is_data(self) -> bool:
+        """Whether the parameter relates to the forcing data, not the model."""
+        return self.component == "data"
 
 
 # -----------------------------------------------------------------------------
@@ -93,6 +191,7 @@ _ROUTING_CELERITY_VARIATION = [
         aliases=["channel_reference_discharge"],
         min=0.001,
         max=1000.0,
+        scale="log",
         default=1.0,
         mandatory=False,
     ),
@@ -107,6 +206,7 @@ _ROUTING_GEOMETRY = [
         aliases=["channel_width"],
         min=0.5,
         max=500.0,
+        scale="log",
         default=10.0,
         mandatory=False,
     ),
@@ -154,6 +254,7 @@ PROCESS_PARAM_SPECS: dict[str, list[ParamSpec]] = {
             aliases=[],
             min=0.0001,
             max=1,
+            scale="log",
             mandatory=True,
         )
     ],
@@ -167,6 +268,7 @@ PROCESS_PARAM_SPECS: dict[str, list[ParamSpec]] = {
             aliases=[],
             min=0.0001,
             max=1,
+            scale="log",
             mandatory=True,
         ),
         ParamSpec(
@@ -192,6 +294,7 @@ PROCESS_PARAM_SPECS: dict[str, list[ParamSpec]] = {
             aliases=[],
             min=0.0001,
             max=3,
+            scale="log",
             mandatory=True,
         ),
         ParamSpec(
@@ -345,6 +448,11 @@ PROCESS_PARAM_SPECS: dict[str, list[ParamSpec]] = {
             # The reservoir time constant scales with unit area / (beta sqrt(slope)):
             # large or flat units need a high beta to drain within the day.
             max=100000,
+            # Below ~3000 beta shapes the hydrograph; above a threshold that grows
+            # with unit area (and flatness) the reservoir empties within the day
+            # and beta no longer matters. A linear search over [100, 1e5] would
+            # spend nearly all draws on that plateau.
+            scale="log",
             mandatory=True,
         )
     ],
@@ -779,6 +887,7 @@ PROCESS_PARAM_SPECS: dict[str, list[ParamSpec]] = {
             aliases=["k_uz"],
             min=0.0001,
             max=1,
+            scale="log",
             mandatory=True,
         ),
         ParamSpec(
@@ -941,6 +1050,7 @@ PROCESS_PARAM_SPECS: dict[str, list[ParamSpec]] = {
             aliases=["X3"],
             min=1,
             max=500,
+            scale="log",
             default=90.0,
             mandatory=True,
         ),
@@ -971,6 +1081,7 @@ PROCESS_PARAM_SPECS: dict[str, list[ParamSpec]] = {
             aliases=["X3"],
             min=1,
             max=500,
+            scale="log",
             default=90.0,
             mandatory=True,
         ),
@@ -998,6 +1109,7 @@ PROCESS_PARAM_SPECS: dict[str, list[ParamSpec]] = {
             aliases=["X6"],
             min=0.05,
             max=20,
+            scale="log",
             default=4.0,
             mandatory=True,
         ),
@@ -1086,6 +1198,7 @@ PROCESS_PARAM_SPECS: dict[str, list[ParamSpec]] = {
             aliases=["snow_wflow_reference_swe"],
             min=100,
             max=20000,
+            scale="log",
             default=10000,
             mandatory=False,
         ),
@@ -1198,6 +1311,7 @@ PROCESS_PARAM_SPECS: dict[str, list[ParamSpec]] = {
             aliases=["snow_redist_frey_dyn_rho_scale"],
             min=0.1,
             max=10,
+            scale="log",
             default=1.2,
             mandatory=False,
         ),
@@ -1234,7 +1348,13 @@ BRICK_PARAM_SPECS: dict[str, ParamSpec] = {
     # itself through 'parameter_ranges' (see Socont), rather than every brick in
     # every model paying for one model's failure mode.
     "capacity": ParamSpec(
-        name="capacity", unit="mm", aliases=[], min=0.1, max=3000, mandatory=True
+        name="capacity",
+        unit="mm",
+        aliases=[],
+        min=0.1,
+        max=3000,
+        mandatory=True,
+        scale="log",
     ),
 }
 
@@ -1242,6 +1362,27 @@ BRICK_PARAM_SPECS: dict[str, ParamSpec] = {
 # -----------------------------------------------------------------------------
 # Validation & helper utilities for parameter specs
 # -----------------------------------------------------------------------------
+def _as_alias_list(aliases: str | list[str] | None) -> list[str]:
+    """Aliases as a new list (a single alias may be given as a string)."""
+    if aliases is None:
+        return []
+    if isinstance(aliases, str):
+        return [aliases]
+    return list(aliases)
+
+
+def _copy_value(value: float | list[float] | None) -> float | list[float] | None:
+    """A copy of a list value, so two fields never share (and co-mutate) a list."""
+    return list(value) if isinstance(value, list) else value
+
+
+def _is_scalar_bound(bound: float | list[float] | None) -> bool:
+    """Whether a range bound is a defined number (not None, NaN or a list)."""
+    if bound is None or isinstance(bound, list):
+        return False
+    return not math.isnan(float(bound))
+
+
 def _has_snow(options: dict) -> bool:
     """Whether the model options configure a snow routine.
 
@@ -1300,35 +1441,83 @@ class ParameterSet:
         Sets up empty containers for parameters, constraints, and the list of
         parameters to assess during calibration.
         """
-        self.parameters: pd.DataFrame = pd.DataFrame(
-            columns=[
-                "component",
-                "name",
-                "unit",
-                "aliases",
-                "value",
-                "min",
-                "max",
-                "default",
-                "mandatory",
-                "prior",
-                "transform",
-            ]
-        )
+        # The parameters, in definition order. The internal bookkeeping below refers
+        # to a parameter by its position in this list.
+        self._parameters: list[Parameter] = []
+        # Lower-cased alias or 'component:name' -> position in _parameters. The
+        # lookup is case-insensitive; on a clash the first definition wins.
+        self._lookup: dict[str, int] = {}
         self.constraints: list[list[str]] = []
         self._allow_changing: list[str] = []
         #: Parameters that follow another one, as {dependent: (driver, factor)}:
         #: the dependent always takes the driver's value times the factor.
         self._links: dict[str, tuple[str, float]] = {}
-        # Monthly-varying parameters: DataFrame index -> 12 monthly values (Jan..Dec).
+        # Monthly-varying parameters: position -> 12 monthly values (Jan..Dec).
         # The scalar 'value' still holds the annual mean as a baseline.
-        self._monthly_values: dict[Hashable, list[float]] = {}
-        # Spatial (per-unit) parameters: DataFrame index -> hydro-unit property name.
+        self._monthly_values: dict[int, list[float]] = {}
+        # Spatial (per-unit) parameters: position -> hydro-unit property name.
         # The scalar 'value' is kept as a fallback for units lacking the property.
-        self._spatial: dict[Hashable, str] = {}
-        # Spatial and monthly parameters: DataFrame index -> the 12 hydro-unit property
+        self._spatial: dict[int, str] = {}
+        # Spatial and monthly parameters: position -> the 12 hydro-unit property
         # names (Jan..Dec). Each unit follows its own monthly series.
-        self._spatial_monthly: dict[Hashable, list[str]] = {}
+        self._spatial_monthly: dict[int, list[str]] = {}
+
+    def __iter__(self) -> Iterator[Parameter]:
+        """Iterate over the parameters (model and data ones), in definition order."""
+        return iter(self._parameters)
+
+    @property
+    def parameters(self) -> pd.DataFrame:
+        """
+        A table of the parameters, one row per parameter (read-only snapshot).
+
+        Kept for inspection and backward compatibility: the table is rebuilt on
+        each access, so editing it does not change the parameter set. Use the
+        setters (``set_values``, ``change_range``, ...) or :meth:`get_parameter`.
+        """
+        return self.to_dataframe()
+
+    def to_dataframe(self) -> pd.DataFrame:
+        """
+        Return the parameters as a DataFrame, one row per parameter.
+
+        The columns are the fields of :class:`Parameter`. The table is a copy:
+        editing it does not change the parameter set.
+
+        Returns
+        -------
+        pd.DataFrame
+            The parameter table.
+        """
+        rows = []
+        for param in self._parameters:
+            row = {}
+            for key in PARAMETER_FIELDS:
+                value = getattr(param, key)
+                # Copy the lists so editing the table leaves the set untouched.
+                row[key] = list(value) if isinstance(value, list) else value
+            rows.append(row)
+        return pd.DataFrame(rows, columns=list(PARAMETER_FIELDS), dtype=object)
+
+    def get_parameter(self, name: str) -> Parameter:
+        """
+        Return a parameter by name or alias.
+
+        The returned object is the one held by the set: read its fields freely,
+        but change them through the setters of the set, which check the values.
+
+        Parameters
+        ----------
+        name
+            The parameter name with its component (e.g. 'slow_reservoir:capacity')
+            or one of its aliases (case-insensitive).
+
+        Returns
+        -------
+        Parameter
+            The parameter.
+        """
+        return self._parameters[self._get_parameter_index(name)]
 
     @property
     def allow_changing(self) -> list[str]:
@@ -1420,25 +1609,26 @@ class ParameterSet:
         # Every value the driver can take must suit the dependent too: otherwise
         # setting the driver fails part-way through a calibration, on the first
         # value the dependent cannot take.
-        driver_row = self.parameters.loc[driver_index]
-        dependent_row = self.parameters.loc[dependent_index]
+        driver_param = self._parameters[driver_index]
+        dependent_param = self._parameters[dependent_index]
         bounds = [
-            driver_row["min"],
-            driver_row["max"],
-            dependent_row["min"],
-            dependent_row["max"],
+            driver_param.min,
+            driver_param.max,
+            dependent_param.min,
+            dependent_param.max,
         ]
-        if all(b is not None and not pd.isna(b) for b in bounds) and (
-            driver_row["min"] * factor < dependent_row["min"]
-            or driver_row["max"] * factor > dependent_row["max"]
+        # List-valued ranges are not compared (no list parameter is linked).
+        if all(_is_scalar_bound(b) for b in bounds) and (
+            driver_param.min * factor < dependent_param.min
+            or driver_param.max * factor > dependent_param.max
         ):
             scaled = "" if factor == 1 else f" times {factor:g}"
             raise ConfigurationError(
                 f"'{dependent}' cannot follow '{driver}'{scaled}: the range of "
-                f"'{driver}'{scaled} [{driver_row['min'] * factor:g}, "
-                f"{driver_row['max'] * factor:g}] is not within that of "
-                f"'{dependent}' [{dependent_row['min']:g}, "
-                f"{dependent_row['max']:g}]. Narrow the range of '{driver}' (e.g. "
+                f"'{driver}'{scaled} [{driver_param.min * factor:g}, "
+                f"{driver_param.max * factor:g}] is not within that of "
+                f"'{dependent}' [{dependent_param.min:g}, "
+                f"{dependent_param.max:g}]. Narrow the range of '{driver}' (e.g. "
                 "in the 'parameters' section of the project file) to the values "
                 "both can take.",
                 item_name=dependent,
@@ -1481,7 +1671,7 @@ class ParameterSet:
                 return link
         return None
 
-    def _remove_link(self, dependent_index: Hashable) -> None:
+    def _remove_link(self, dependent_index: int) -> None:
         """Drop the link of the parameter at this index, under whichever alias."""
         for key in list(self._links):
             if self._get_parameter_index(key) == dependent_index:
@@ -1502,7 +1692,7 @@ class ParameterSet:
             # The two may not share a range; a driver value the dependent cannot
             # take is a configuration error, not something to silently clip.
             self._check_value_range(index, dependent, value, allow_adapt=False)
-            self.parameters.loc[index, "value"] = value
+            self._parameters[index].value = value
 
     def define_parameter(
         self,
@@ -1514,6 +1704,7 @@ class ParameterSet:
         max_val: float | list[float] | None = None,
         default: float | list[float] | None = None,
         mandatory: bool = True,
+        scale: str = "linear",
     ) -> None:
         """
         Define a parameter by setting its properties.
@@ -1542,33 +1733,45 @@ class ParameterSet:
         mandatory
             If the parameter needs to be defined or if it can silently use the
             default value.
+        scale
+            The space the parameter is sampled and calibrated in: 'linear', 'log'
+            or 'asinh' (see :class:`ParamSpec`). A log scale needs a positive
+            range; a list-valued or non-positive range falls back to 'linear' (a
+            spec's range overridden down to 0, e.g. the canopy capacity).
         """
         value = None
         if not mandatory and default is not None:
-            value = default
+            value = _copy_value(default)
 
+        aliases = _as_alias_list(aliases)
         self._check_aliases_uniqueness(aliases)
         self._check_min_max_consistency(min_val, max_val)
+        transform = ParameterTransform.for_scale(scale)
+        if transform is not None and not self._scale_fits(scale, min_val):
+            transform = None
 
-        new_row = pd.Series(
-            {
-                "component": component,
-                "name": name,
-                "unit": unit,
-                "aliases": aliases,
-                "value": value,
-                "min": min_val,
-                "max": max_val,
-                "default": default,
-                "mandatory": mandatory,
-                "prior": None,
-                "transform": None,
-            }
+        self._add(
+            Parameter(
+                component=component,
+                name=name,
+                unit=unit,
+                aliases=aliases,
+                value=value,
+                min=min_val,
+                max=max_val,
+                default=default,
+                mandatory=mandatory,
+                transform=transform,
+            )
         )
 
-        self.parameters = pd.concat(
-            [self.parameters, new_row.to_frame().T], ignore_index=True
-        )
+    def _add(self, param: Parameter) -> None:
+        """Append a parameter and register its names for the lookup."""
+        index = len(self._parameters)
+        self._parameters.append(param)
+        self._lookup.setdefault(param.full_name.lower(), index)
+        for alias in param.aliases:
+            self._lookup.setdefault(alias.lower(), index)
 
     def add_aliases(self, parameter_name: str, aliases: list[str] | str) -> None:
         """
@@ -1583,14 +1786,12 @@ class ParameterSet:
             Aliases to the parameter name, such as names used in other implementations
             (e.g., kgl, an). Aliases must be unique.
         """
-        if not isinstance(aliases, list):
-            aliases = [aliases]
+        aliases = _as_alias_list(aliases)
         index = self._get_parameter_index(parameter_name)
-        current = self.parameters.at[index, "aliases"]
-        if current is None:
-            self.parameters.at[index, "aliases"] = aliases
-        else:
-            self.parameters.at[index, "aliases"] = current + aliases
+        param = self._parameters[index]
+        param.aliases = param.aliases + aliases
+        for alias in aliases:
+            self._lookup.setdefault(alias.lower(), index)
 
     def change_range(
         self,
@@ -1613,18 +1814,40 @@ class ParameterSet:
             New minimum value, or None to keep the current minimum.
         max_val
             New maximum value, or None to keep the current maximum.
+
+        Raises
+        ------
+        ConfigurationError
+            If the parameter is on a log scale and the new minimum is not positive
+            (change its scale first with :meth:`set_scale`).
         """
         index = self._get_parameter_index(parameter)
         if min_val is not None:
-            self.parameters.loc[index, "min"] = min_val
+            transform = self._get_transform(index)
+            if (
+                transform is not None
+                and transform.scale == "log"
+                and not self._scale_fits("log", min_val)
+            ):
+                raise ConfigurationError(
+                    f"The parameter '{parameter}' is calibrated on a log scale, "
+                    f"which needs a positive minimum (got {min_val}). Set its "
+                    f"scale to 'linear' first (set_scale, or 'calibration.scale' "
+                    f"in a project file).",
+                    item_name=parameter,
+                    item_value=min_val,
+                    reason="Range incompatible with the scale",
+                )
+            self._parameters[index].min = min_val
         if max_val is not None:
-            self.parameters.loc[index, "max"] = max_val
+            self._parameters[index].max = max_val
 
     def set_transform(
         self,
         parameter: str,
         to_transformed: Callable[[float], float],
         to_real: Callable[[float], float],
+        scale: str = "custom",
     ) -> None:
         """
         Attach a transform between the real and transformed values of a parameter.
@@ -1643,23 +1866,81 @@ class ParameterSet:
             Function mapping the real value to the transformed value.
         to_real
             Function mapping the transformed value back to the real value.
+        scale
+            The kind of transform, for reporting: 'log' or 'asinh' when it is one
+            of them up to a constant (e.g. log(k / 24)), otherwise 'custom'.
 
         Raises
         ------
         ConfigurationError
             If the parameter is list-valued (transforms are not supported for lists).
         """
-        index = self._get_parameter_index(parameter)
-        if isinstance(self.parameters.loc[index, "min"], list) or isinstance(
-            self.parameters.loc[index, "value"], list
-        ):
+        param = self.get_parameter(parameter)
+        if isinstance(param.min, list) or isinstance(param.value, list):
             raise ConfigurationError(
                 "Transforms on list-valued parameters are not supported.",
                 item_name=parameter,
                 reason="Unsupported parameter type",
             )
-        self.parameters.at[index, "transform"] = ParameterTransform(
-            to_transformed, to_real
+        param.transform = ParameterTransform(to_transformed, to_real, scale=scale)
+
+    def set_scale(self, parameter: str, scale: str) -> None:
+        """
+        Set the space a parameter is sampled and calibrated in.
+
+        Replaces any transform the parameter has (its default scale, or a model's
+        own transform) by the one of the named scale.
+
+        Parameters
+        ----------
+        parameter
+            Name (or alias) of the parameter.
+        scale
+            'linear', 'log' (needs a positive minimum) or 'asinh'.
+
+        Raises
+        ------
+        ConfigurationError
+            If the scale is unknown, does not fit the parameter's range, or the
+            parameter is list-valued.
+        """
+        transform = ParameterTransform.for_scale(scale)
+        param = self.get_parameter(parameter)
+        if transform is None:
+            param.transform = None
+            return
+        if not self._scale_fits(scale, param.min):
+            raise ConfigurationError(
+                f"A {scale} scale does not fit the range of '{parameter}' (minimum "
+                f"{param.min}).",
+                item_name=parameter,
+                item_value=scale,
+                reason="Scale incompatible with the range",
+            )
+        self.set_transform(
+            parameter, transform.to_transformed, transform.to_real, scale=scale
+        )
+
+    def get_scale(self, name: str) -> str:
+        """
+        The space a parameter is sampled and calibrated in.
+
+        Returns
+        -------
+        str
+            'linear' (no transform), 'log', 'asinh', or 'custom' for a model's
+            own transform of another kind.
+        """
+        transform = self.get_transform(name)
+        return "linear" if transform is None else transform.scale
+
+    @staticmethod
+    def _scale_fits(scale: str, min_val: float | list[float] | None) -> bool:
+        """Whether a scale can apply to a parameter of this minimum."""
+        if scale != "log":
+            return not isinstance(min_val, list)
+        return (
+            min_val is not None and not isinstance(min_val, list) and float(min_val) > 0
         )
 
     def set_prior(self, parameter: str, prior: spotpy.parameter) -> None:
@@ -1689,9 +1970,9 @@ class ParameterSet:
                 install_command="pip install spotpy",
             )
 
-        index = self._get_parameter_index(parameter)
+        param = self.get_parameter(parameter)
         prior.name = parameter
-        self.parameters.loc[index, "prior"] = prior
+        param.prior = prior
 
     def list_constraints(self) -> None:
         """
@@ -1800,10 +2081,10 @@ class ParameterSet:
         bool
             True if ranges are satisfied, False otherwise.
         """
-        for _, row in self.parameters.iterrows():
-            min_val = row["min"]
-            max_val = row["max"]
-            value = row["value"]
+        for param in self._parameters:
+            min_val = param.min
+            max_val = param.max
+            value = param.value
 
             if value is None:
                 return False
@@ -1862,7 +2143,7 @@ class ParameterSet:
                 value = self._check_value_range(
                     index, key, value, allow_adapt=allow_adapt
                 )
-            self.parameters.loc[index, "value"] = value
+            self._parameters[index].value = value
 
         # A linked parameter follows its driver on every assignment, so the
         # constraint and range checks that follow see the value the model runs.
@@ -1939,7 +2220,7 @@ class ParameterSet:
         self._monthly_values[index] = checked
         # Keep the scalar value as the annual mean so validity checks pass and any
         # non-monthly consumer still sees a sensible value.
-        self.parameters.loc[index, "value"] = sum(checked) / 12.0
+        self._parameters[index].value = sum(checked) / 12.0
 
     def get_monthly_parameters(self) -> list[tuple[str, str, list[float]]]:
         """
@@ -1953,10 +2234,10 @@ class ParameterSet:
         """
         monthly = []
         for index, values in self._monthly_values.items():
-            row = self.parameters.loc[index]
-            if row["component"] == "data":
+            param = self._parameters[index]
+            if param.is_data:
                 continue
-            monthly.append((row["component"], row["name"], values))
+            monthly.append((param.component, param.name, values))
         return monthly
 
     def set_spatial(self, name: str, property_name: str) -> None:
@@ -2061,27 +2342,24 @@ class ParameterSet:
         ConfigurationError
             If a per-unit value lies outside the parameter range.
         """
-        units = getattr(hydro_units, "hydro_units", None)
-        if units is None or units.empty:
+        if hydro_units is None or hydro_units.get_hydro_unit_count() == 0:
             return
 
-        # The columns are a (property, unit) MultiIndex, but the level names depend
-        # on how the units were built, so the property level is taken by position.
-        available = set(units.columns.get_level_values(0))
+        available = set(hydro_units.get_units())
         bindings = [(index, [prop], False) for index, prop in self._spatial.items()]
         bindings += [
             (index, props, True) for index, props in self._spatial_monthly.items()
         ]
 
         for index, properties, monthly in bindings:
-            row = self.parameters.loc[index]
-            if row["component"] == "data":
+            param = self._parameters[index]
+            if param.is_data:
                 continue
-            key = row["aliases"][0] if row["aliases"] else row["name"]
+            key = param.aliases[0] if param.aliases else param.name
             for prop in properties:
                 if prop not in available:
                     continue
-                values = np.asarray(units[prop], dtype=float).ravel()
+                values = hydro_units.get(prop).astype(float)
                 values = values[~np.isnan(values)]
                 if values.size == 0:
                     continue
@@ -2097,7 +2375,7 @@ class ParameterSet:
         Parameters
         ----------
         index
-            Index of the parameter in the DataFrame.
+            Position of the parameter in the set.
         key
             Parameter name or alias (for error messages).
         prop
@@ -2135,10 +2413,10 @@ class ParameterSet:
         """
         spatial = []
         for index, property_name in self._spatial.items():
-            row = self.parameters.loc[index]
-            if row["component"] == "data":
+            param = self._parameters[index]
+            if param.is_data:
                 continue
-            spatial.append((row["component"], row["name"], property_name))
+            spatial.append((param.component, param.name, property_name))
         return spatial
 
     def get_spatial_monthly_parameters(self) -> list[tuple[str, str, list[str]]]:
@@ -2152,10 +2430,10 @@ class ParameterSet:
         """
         spatial_monthly = []
         for index, property_names in self._spatial_monthly.items():
-            row = self.parameters.loc[index]
-            if row["component"] == "data":
+            param = self._parameters[index]
+            if param.is_data:
                 continue
-            spatial_monthly.append((row["component"], row["name"], property_names))
+            spatial_monthly.append((param.component, param.name, property_names))
         return spatial_monthly
 
     def get_transform(self, name: str) -> ParameterTransform | None:
@@ -2209,8 +2487,7 @@ class ParameterSet:
         float
             The parameter value.
         """
-        index = self._get_parameter_index(name)
-        return self.parameters.loc[index, "value"]
+        return self.get_parameter(name).value
 
     def get_transformed(self, name: str) -> float:
         """
@@ -2229,10 +2506,10 @@ class ParameterSet:
         float
             The transformed parameter value.
         """
-        index = self._get_parameter_index(name)
-        value = self.parameters.loc[index, "value"]
-        transform = self._get_transform(index)
-        return value if transform is None else transform.to_transformed(value)
+        param = self.get_parameter(name)
+        if param.transform is None:
+            return param.value
+        return param.transform.to_transformed(param.value)
 
     def are_valid(self) -> bool:
         """
@@ -2255,10 +2532,7 @@ class ParameterSet:
         bool
             True if all parameters are defined and have a value, False otherwise.
         """
-        for _, row in self.parameters.iterrows():
-            if row["value"] is None:
-                return False
-        return True
+        return all(param.value is not None for param in self._parameters)
 
     def get_undefined(self) -> list[str]:
         """
@@ -2269,22 +2543,18 @@ class ParameterSet:
         list[str]
             List of the undefined parameter names.
         """
-        undefined = []
-        for _, row in self.parameters.iterrows():
-            if row["value"] is None:
-                undefined.append(row["name"])
-        return undefined
+        return [param.name for param in self._parameters if param.value is None]
 
-    def get_model_parameters(self) -> pd.DataFrame:
+    def get_model_parameters(self) -> list[Parameter]:
         """
         Get the model-only parameters (excluding data-related parameters).
 
         Returns
         -------
-        pd.DataFrame
-            DataFrame containing model parameters only.
+        list[Parameter]
+            The model parameters, in definition order.
         """
-        return self.parameters[self.parameters["component"] != "data"]
+        return [param for param in self._parameters if not param.is_data]
 
     def add_data_parameter(
         self,
@@ -2315,22 +2585,18 @@ class ParameterSet:
         self._check_aliases_uniqueness(aliases)
         self._check_min_max_consistency(min_val, max_val)
 
-        new_row = pd.Series(
-            {
-                "component": "data",
-                "name": name,
-                "unit": unit,
-                "aliases": aliases,
-                "value": value,
-                "min": min_val,
-                "max": max_val,
-                "default": value,
-                "mandatory": False,
-            }
-        )
-
-        self.parameters = pd.concat(
-            [self.parameters, new_row.to_frame().T], ignore_index=True
+        self._add(
+            Parameter(
+                component="data",
+                name=name,
+                unit=unit,
+                aliases=aliases,
+                value=value,
+                min=min_val,
+                max=max_val,
+                default=_copy_value(value),
+                mandatory=False,
+            )
         )
 
     def is_for_forcing(self, parameter_name: str) -> bool:
@@ -2347,10 +2613,9 @@ class ParameterSet:
         bool
             True if relates to forcing data, False otherwise.
         """
-        index = self._get_parameter_index(parameter_name)
-        return self.parameters.loc[index, "component"] == "data"
+        return self.get_parameter(parameter_name).is_data
 
-    def set_random_values(self, parameters: list[str]) -> pd.DataFrame:
+    def set_random_values(self, parameters: list[str]) -> dict:
         """
         Set the provided parameter to random values.
 
@@ -2365,42 +2630,29 @@ class ParameterSet:
 
         Returns
         -------
-        pd.DataFrame
-            A dataframe with the assigned parameter values.
+        dict
+            The assigned values, keyed by the given names (copies of the lists for
+            list-valued parameters).
 
         Raises
         ------
         ValueError
             If parameter constraints cannot be satisfied after 1000 iterations.
         """
-
-        # Create a dataframe to return assigned values
-        assigned_values = pd.DataFrame(columns=parameters)
+        assigned_values = {}
 
         for i in range(1100):
             for key in parameters:
-                index = self._get_parameter_index(key)
-                min_val = self.parameters.loc[index, "min"]
-                max_val = self.parameters.loc[index, "max"]
-
-                if isinstance(min_val, list):
-                    if self.parameters.loc[index, "value"] is None:
-                        self.parameters.loc[index, "value"] = [0] * len(min_val)
-                    for (idx, min_v), max_v in zip(enumerate(min_val), max_val):
-                        self.parameters.loc[index, "value"][idx] = random.uniform(
-                            min_v, max_v
-                        )
+                param = self.get_parameter(key)
+                if isinstance(param.min, list):
+                    param.value = [
+                        random.uniform(min_v, max_v)
+                        for min_v, max_v in zip(param.min, param.max)
+                    ]
+                    assigned_values[key] = list(param.value)
                 else:
-                    self.parameters.loc[index, "value"] = random.uniform(
-                        min_val, max_val
-                    )
-
-                if isinstance(min_val, list):
-                    assigned_values.loc[0, key] = self.parameters.loc[
-                        index, "value"
-                    ].copy()
-                else:
-                    assigned_values.loc[0, key] = self.parameters.loc[index, "value"]
+                    param.value = random.uniform(param.min, param.max)
+                    assigned_values[key] = param.value
 
             if self.constraints_satisfied():
                 break
@@ -2450,16 +2702,13 @@ class ParameterSet:
 
         spotpy_params = []
         for param_name in self.allow_changing:
-            index = self._get_parameter_index(param_name)
-            param = self.parameters.loc[index]
-            # The prior is either unset (NaN) or a spotpy parameter object; pd.isna
-            # handles both (np.isnan would raise on the object).
-            if not pd.isna(param["prior"]):
+            param = self.get_parameter(param_name)
+            if param.prior is not None:
                 # A supplied prior is assumed to already be in optimizer space.
-                spotpy_params.append(param["prior"])
+                spotpy_params.append(param.prior)
             else:
-                low, high = param["min"], param["max"]
-                transform = self._get_transform(index)
+                low, high = param.min, param.max
+                transform = param.transform
                 if transform is not None:
                     # The optimizer searches in transformed space; map the real
                     # bounds through the transform (sorted to handle decreasing maps).
@@ -2488,14 +2737,13 @@ class ParameterSet:
         file_type
             The type of file to generate: 'json', 'yaml', or 'both'.
         """
-        grouped_params = self.parameters.groupby("component", sort=False)
-        file_content = {}
-
-        for group_name, group in grouped_params:
-            group_content = {}
-            for _, row in group.iterrows():
-                group_content.update({row["name"]: row["value"]})
-            file_content.update({group_name: group_content})
+        # Grouped by component, in the order the components first appear.
+        file_content: dict[str, dict] = {}
+        for param in self._parameters:
+            component = param.component
+            if isinstance(component, (list, tuple)):
+                component = ",".join(component)
+            file_content.setdefault(component, {})[param.name] = param.value
 
         dump_config_file(file_content, directory, name, file_type)
 
@@ -3242,16 +3490,14 @@ class ParameterSet:
         ValueError
             If any alias already exists in the parameters list.
         """
-        if aliases is None:
+        if not aliases:
             return
 
         # Aliases must be unique case-insensitively, as the parameter lookup is
         # case-insensitive.
-        existing_aliases = [
-            alias.lower()
-            for alias in self.parameters.explode("aliases")["aliases"].tolist()
-            if isinstance(alias, str)
-        ]
+        existing_aliases = {
+            alias.lower() for param in self._parameters for alias in param.aliases
+        }
         for alias in aliases:
             if alias.lower() in existing_aliases:
                 raise ConfigurationError(
@@ -3260,7 +3506,7 @@ class ParameterSet:
                     reason="Duplicate alias",
                 )
 
-    def _check_not_spatial(self, index: Hashable, name: str) -> None:
+    def _check_not_spatial(self, index: int, name: str) -> None:
         """
         Reject shared monthly values on a parameter that is already spatial.
 
@@ -3273,7 +3519,7 @@ class ParameterSet:
         Parameters
         ----------
         index
-            Index of the parameter in the parameter table.
+            Position of the parameter in the set.
         name
             The parameter name or alias, for the error message.
 
@@ -3316,7 +3562,7 @@ class ParameterSet:
         Parameters
         ----------
         index
-            Index of the parameter in the DataFrame.
+            Position of the parameter in the set.
         key
             Parameter name or alias (for error messages).
         value
@@ -3334,8 +3580,8 @@ class ParameterSet:
         ValueError
             If value is out of range and allow_adapt is False.
         """
-        max_val = self.parameters.loc[index, "max"]
-        min_val = self.parameters.loc[index, "min"]
+        max_val = self._parameters[index].max
+        min_val = self._parameters[index].min
 
         if not isinstance(min_val, list):
             if max_val is not None and value > max_val:
@@ -3387,30 +3633,25 @@ class ParameterSet:
 
         return value
 
-    def _get_transform(self, index: int | Hashable) -> ParameterTransform | None:
+    def _get_transform(self, index: int) -> ParameterTransform | None:
         """
         Return the transform attached to a parameter, or None.
-
-        The ``transform`` cell may be missing (filled as NaN by concat for rows that
-        omit the key, e.g. data parameters) rather than None, so membership is checked
-        by type rather than identity.
 
         Parameters
         ----------
         index
-            Index of the parameter in the DataFrame.
+            Position of the parameter in the set.
 
         Returns
         -------
         ParameterTransform | None
             The transform if one is set, otherwise None.
         """
-        transform = self.parameters.loc[index, "transform"]
-        return transform if isinstance(transform, ParameterTransform) else None
+        return self._parameters[index].transform
 
     def _get_parameter_index(
         self, name: str, raise_exception: bool = True
-    ) -> int | Hashable | None:
+    ) -> int | None:
         """
         Get the index of a parameter by name or alias.
 
@@ -3424,8 +3665,8 @@ class ParameterSet:
 
         Returns
         -------
-        int | Hashable | None
-            The index of the parameter in the DataFrame, or None if not found and
+        int | None
+            The position of the parameter in the set, or None if not found and
             raise_exception is False.
 
         Raises
@@ -3434,14 +3675,9 @@ class ParameterSet:
             If the parameter is not found and raise_exception is True.
         """
         # The matching is case-insensitive (e.g. 'PERC' and 'perc' are equivalent).
-        name_lower = name.lower()
-        for index, row in self.parameters.iterrows():
-            if (
-                row["aliases"] is not None
-                and name_lower in (alias.lower() for alias in row["aliases"])
-                or name_lower == (row["component"] + ":" + row["name"]).lower()
-            ):
-                return index
+        index = self._lookup.get(name.lower())
+        if index is not None:
+            return index
 
         if raise_exception:
             raise ConfigurationError(

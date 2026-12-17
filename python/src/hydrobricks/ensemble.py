@@ -66,13 +66,14 @@ import pandas as pd
 
 from hydrobricks._exceptions import ConfigurationError, DataError
 from hydrobricks._utils import run_model_once
+from hydrobricks.parameters import _copy_value
 from hydrobricks.trainer import _WORST_PENALTY
 
 if TYPE_CHECKING:
     from hydrobricks.evaluation.discharge import DischargeObservations
     from hydrobricks.forcing import Forcing
     from hydrobricks.models.model import Model
-    from hydrobricks.parameters import ParameterSet
+    from hydrobricks.parameters import ParameterSet, ParameterTransform
     from hydrobricks.periods import Periods
 
 logger = logging.getLogger(__name__)
@@ -92,6 +93,62 @@ _REJECTED_LIMIT = -_WORST_PENALTY / 2
 # Below this fraction of the parameter ranges, the retained sets are considered
 # indistinguishable and the selection warns (see the module docstring).
 _DEGENERATE_SPREAD = 0.01
+
+
+def parameter_ranges(
+    parameters: ParameterSet | None, names: Sequence[str]
+) -> dict[str, tuple[float, float]]:
+    """The ``(min, max)`` range of each named parameter that has a scalar one.
+
+    The ranges an ensemble is measured against (deduplication tolerance,
+    coverage of the parameter space). Unknown names, monthly parameters and
+    parameters without bounds are left out.
+    """
+    ranges: dict[str, tuple[float, float]] = {}
+    if parameters is None:
+        return ranges
+    for name in names:
+        if not parameters.has(str(name)):
+            continue
+        param = parameters.get_parameter(str(name))
+        low, high = param.min, param.max
+        if low is None or high is None or isinstance(low, list):
+            continue
+        ranges[str(name)] = (float(low), float(high))
+    return ranges
+
+
+def parameter_transforms(
+    parameters: ParameterSet | None, names: Sequence[str]
+) -> dict[str, ParameterTransform]:
+    """The transform of each named parameter that is not on a linear scale.
+
+    The sets are compared in the space they were sampled in: a parameter on a
+    log scale (see :class:`~hydrobricks.parameters.ParamSpec`) is measured in
+    decades, not in real units.
+    """
+    transforms: dict[str, ParameterTransform] = {}
+    if parameters is None:
+        return transforms
+    for name in names:
+        transform = parameters.get_transform(str(name))
+        if transform is not None:
+            transforms[str(name)] = transform
+    return transforms
+
+
+def _to_sampled(values: Any, transform: ParameterTransform | None) -> np.ndarray:
+    """Values mapped to the sampled space (NaN where the transform is undefined)."""
+    values = np.asarray(values, dtype=float)
+    if transform is None:
+        return values
+    out = np.full(values.shape, np.nan)
+    for i, value in np.ndenumerate(values):
+        try:
+            out[i] = transform.to_transformed(float(value))
+        except (ValueError, OverflowError):
+            pass
+    return out
 
 
 def _score_columns(columns: Sequence[str]) -> list[str]:
@@ -124,6 +181,11 @@ class ParameterEnsemble:
         as a fraction of the explored range, and to scale ``dedup_tol``.
     name
         Optional label, carried into messages.
+    transforms
+        The ``{name: ParameterTransform}`` of the parameters not sampled on a
+        linear scale (see :func:`parameter_transforms`). The distances between
+        sets (``dedup_tol``) and the spreads are then measured in the sampled
+        space: a log-scaled parameter in decades.
 
     Raises
     ------
@@ -136,6 +198,7 @@ class ParameterEnsemble:
         table: pd.DataFrame,
         ranges: dict[str, tuple[float, float]] | None = None,
         name: str | None = None,
+        transforms: dict[str, ParameterTransform] | None = None,
     ) -> None:
         table = pd.DataFrame(table).reset_index(drop=True)
         if SET_ID not in table.columns:
@@ -165,6 +228,7 @@ class ParameterEnsemble:
         self._scores = scores
         self._parameters = parameters
         self.ranges = dict(ranges or {})
+        self.transforms = dict(transforms or {})
         self.name = name
 
     # --- Shape ---------------------------------------------------------------
@@ -277,6 +341,7 @@ class ParameterEnsemble:
         cls,
         results: pd.DataFrame,
         ranges: dict[str, tuple[float, float]] | None = None,
+        transforms: dict[str, ParameterTransform] | None = None,
         **selection: Any,
     ) -> ParameterEnsemble:
         """Select the sets to keep out of a calibration results table.
@@ -290,11 +355,13 @@ class ParameterEnsemble:
             values.
         ranges
             The ``{name: (min, max)}`` the parameters were sampled in.
+        transforms
+            The transforms of the parameters not sampled on a linear scale.
         **selection
             Passed to :meth:`select` (``keep``, ``threshold``, ``quantile``,
             ``pareto``, ``dedup_tol``, ``objective``).
         """
-        ensemble = cls(results.copy(), ranges=ranges)
+        ensemble = cls(results.copy(), ranges=ranges, transforms=transforms)
         return ensemble.select(**selection)
 
     @classmethod
@@ -327,18 +394,12 @@ class ParameterEnsemble:
 
         parameters = trainer._resolve_parameters(sampler, parameters)
         results = trainer.get_results(sampler, parameters)
-        ranges = {}
-        if parameters is not None:
-            for name in results.columns:
-                if str(name).startswith("score") or not parameters.has(str(name)):
-                    continue
-                index = parameters._get_parameter_index(str(name))
-                low = parameters.parameters.loc[index, "min"]
-                high = parameters.parameters.loc[index, "max"]
-                if low is not None and high is not None:
-                    if not isinstance(low, list):
-                        ranges[str(name)] = (float(low), float(high))
-        return cls.from_results(results, ranges=ranges, **selection)
+        names = [str(n) for n in results.columns if not str(n).startswith("score")]
+        ranges = parameter_ranges(parameters, names)
+        transforms = parameter_transforms(parameters, names)
+        return cls.from_results(
+            results, ranges=ranges, transforms=transforms, **selection
+        )
 
     @classmethod
     def from_parameter_set(
@@ -361,8 +422,7 @@ class ParameterEnsemble:
         """
         if names is None:
             names = parameters.allow_changing or [
-                str(row["name"])
-                for _, row in parameters.get_model_parameters().iterrows()
+                str(param.name) for param in parameters.get_model_parameters()
             ]
         values = {}
         for name in names:
@@ -413,7 +473,8 @@ class ParameterEnsemble:
         dedup_tol
             Drop the sets that repeat one already kept, as a fraction of the
             parameter range (``0.01``: within 1 % of the range on *every*
-            parameter). ``0`` (default) drops the exact duplicates only.
+            parameter), measured in the sampled space (a log-scaled parameter
+            in decades). ``0`` (default) drops the exact duplicates only.
         objective
             Which score column to rank and filter on, for a multi-objective
             calibration (e.g. ``'score2'``). Default: the first one.
@@ -491,7 +552,7 @@ class ParameterEnsemble:
                 reason="Unscored parameter sets",
             )
 
-        selected = ParameterEnsemble(table, ranges=self.ranges, name=self.name)
+        selected = self._like(table)
         selected = selected._deduplicate(dedup_tol)
         if keep is not None:
             if not isinstance(keep, int) or isinstance(keep, bool) or keep < 1:
@@ -509,9 +570,15 @@ class ParameterEnsemble:
                     table = selected.table.iloc[np.unique(positions.astype(int))]
                 else:
                     table = selected.table.iloc[:keep]
-                selected = ParameterEnsemble(table, ranges=self.ranges, name=self.name)
+                selected = self._like(table)
         selected._warn_if_degenerate()
         return selected
+
+    def _like(self, table: pd.DataFrame) -> ParameterEnsemble:
+        """A new ensemble of these sets, with the same ranges and transforms."""
+        return ParameterEnsemble(
+            table, ranges=self.ranges, name=self.name, transforms=self.transforms
+        )
 
     def _non_dominated(self, table: pd.DataFrame) -> np.ndarray:
         """The mask of the non-dominated rows (every score column maximized)."""
@@ -538,10 +605,10 @@ class ParameterEnsemble:
         """Drop the sets that repeat an already kept one (within ``tol``)."""
         if len(self) < 2:
             return self
-        values = self.values.to_numpy(dtype=float)
         if tol <= 0:
             table = self.table.loc[~self.values.duplicated().to_numpy()]
         else:
+            values = np.column_stack([self._sampled(name) for name in self._parameters])
             scale = np.array(
                 [self._range_of(name) for name in self._parameters], dtype=float
             )
@@ -559,15 +626,23 @@ class ParameterEnsemble:
                 dropped,
                 f" (within {tol:g} of the ranges)" if tol > 0 else "",
             )
-        return ParameterEnsemble(table, ranges=self.ranges, name=self.name)
+        return self._like(table)
+
+    def _sampled(self, name: str) -> np.ndarray:
+        """A parameter's values in the space it was sampled in."""
+        column = pd.to_numeric(self.table[name], errors="coerce")
+        return _to_sampled(column.to_numpy(), self.transforms.get(name))
 
     def _range_of(self, name: str) -> float:
-        """The width of a parameter's sampled range, or of its own spread."""
+        """The width of a parameter's sampled range, or of its own spread.
+
+        Both in the sampled space (a log-scaled parameter in decades).
+        """
         if name in self.ranges:
-            low, high = self.ranges[name]
-            return float(high) - float(low)
-        column = pd.to_numeric(self.table[name], errors="coerce")
-        return float(column.max() - column.min())
+            low, high = _to_sampled(self.ranges[name], self.transforms.get(name))
+            return float(abs(high - low))
+        values = self._sampled(name)
+        return float(np.nanmax(values) - np.nanmin(values))
 
     def _warn_if_degenerate(self) -> None:
         """Warn when the retained sets are, for practical purposes, one set."""
@@ -578,10 +653,10 @@ class ParameterEnsemble:
             if name not in self.ranges:
                 continue
             width = self._range_of(name)
-            if width <= 0:
+            if not width > 0:
                 continue
-            column = pd.to_numeric(self.table[name], errors="coerce")
-            covered.append(float(column.max() - column.min()) / width)
+            values = self._sampled(name)
+            covered.append(float(np.nanmax(values) - np.nanmin(values)) / width)
         if covered and max(covered) < _DEGENERATE_SPREAD:
             logger.warning(
                 "The %d retained parameter sets are nearly identical: they "
@@ -601,27 +676,23 @@ class ParameterEnsemble:
         Parameters
         ----------
         parameters
-            A ParameterSet to read the ranges from, when the ensemble does not
-            carry them (e.g. read from a CSV).
+            A ParameterSet to read the ranges and scales from, when the ensemble
+            does not carry them (e.g. read from a CSV).
 
         Returns
         -------
         pandas.DataFrame
             One row per parameter: ``min``, ``q05``, ``median``, ``q95``,
-            ``max``, ``mean``, ``std`` over the sets, and — when the range is
-            known — ``range_covered``, the fraction of the sampled range the
-            sets span.
+            ``max``, ``mean``, ``std`` over the sets (real values), and — when
+            the range is known — ``range_covered``, the fraction of the sampled
+            range the sets span, measured in the sampled space (a log-scaled
+            parameter in decades).
         """
-        ranges = dict(self.ranges)
-        if parameters is not None:
-            for name in self._parameters:
-                if name in ranges or not parameters.has(name):
-                    continue
-                index = parameters._get_parameter_index(name)
-                low = parameters.parameters.loc[index, "min"]
-                high = parameters.parameters.loc[index, "max"]
-                if low is not None and high is not None and not isinstance(low, list):
-                    ranges[name] = (float(low), float(high))
+        ranges = {**parameter_ranges(parameters, self._parameters), **self.ranges}
+        transforms = {
+            **parameter_transforms(parameters, self._parameters),
+            **self.transforms,
+        }
 
         rows = {}
         for name in self._parameters:
@@ -636,11 +707,12 @@ class ParameterEnsemble:
                 "std": float(column.std(ddof=0)),
             }
             if name in ranges:
-                low, high = ranges[name]
-                width = float(high) - float(low)
-                row["range_covered"] = (
-                    (row["max"] - row["min"]) / width if width > 0 else np.nan
-                )
+                transform = transforms.get(name)
+                low, high = _to_sampled(ranges[name], transform)
+                width = float(abs(high - low))
+                values = _to_sampled(column.to_numpy(), transform)
+                covered = float(np.nanmax(values) - np.nanmin(values))
+                row["range_covered"] = covered / width if width > 0 else np.nan
             rows[name] = row
         return pd.DataFrame.from_dict(rows, orient="index")
 
@@ -668,9 +740,8 @@ class ParameterEnsemble:
             )
 
         for name in self._parameters:
-            index = parameters._get_parameter_index(name)
-            low = parameters.parameters.loc[index, "min"]
-            high = parameters.parameters.loc[index, "max"]
+            param = parameters.get_parameter(name)
+            low, high = param.min, param.max
             if isinstance(low, list) or isinstance(high, list):
                 errors.append(
                     f"{where}.{name}: this parameter holds one value per month; "
@@ -824,12 +895,25 @@ class EnsembleRun:
         pandas.DataFrame
             One row per period, with:
 
+            - ``nominal``: the share the band should contain: ``upper -
+              lower``, or for the envelope of the sets (``lower=0, upper=1``)
+              ``(n - 1) / (n + 1)`` for ``n`` sets - the chance that a new
+              member falls between the extremes of ``n`` others (0.82 for 10
+              sets, not 1);
             - ``coverage``: the share of the observations inside the band;
             - ``below`` / ``above``: the share under it (the model too high)
               and over it (the model too low);
             - ``band_width``: its mean width, in the units of the discharge;
             - ``relative_width``: that width over the mean observed discharge,
               comparable between catchments;
+            - ``interval_score``: the mean interval score (Gneiting and
+              Raftery, 2007) - the band width plus, for every observation
+              outside it, its distance to the band divided by the tail share
+              (``lower``, ``1 - upper``, or ``1 / (n + 1)`` for an envelope
+              edge). Lower is better. It weighs width against misses, so a band
+              cannot score well just by being wide (``coverage``) or narrow
+              (``band_width``); ``relative_interval_score`` is it over the mean
+              observed discharge;
             - ``coverage_high`` / ``coverage_low``: the coverage of the high
               flows (observations above their 90th percentile in the period)
               and of the low flows (below their 10th), where a band usually
@@ -847,6 +931,7 @@ class EnsembleRun:
         low = self.discharge.quantile(lower, axis=1)
         high = self.discharge.quantile(upper, axis=1)
         observed = _observed_series(observations).reindex(time)
+        tails = _tail_shares(lower, upper, self.discharge.shape[1])
 
         spans = {"simulation": None}
         if periods is not None:
@@ -858,7 +943,7 @@ class EnsembleRun:
                 mask = np.ones(len(time), dtype=bool)
             else:
                 mask = period.mask(time)
-            rows[name] = _coverage_row(observed[mask], low[mask], high[mask])
+            rows[name] = _coverage_row(observed[mask], low[mask], high[mask], tails)
         return pd.DataFrame.from_dict(rows, orient="index")
 
     def plot(
@@ -941,9 +1026,12 @@ class EnsembleRun:
 
         if ax is None:
             _, ax = plt.subplots(figsize=(11, 4.5))
-        band_label = (
-            f"{100 * lower:g}-{100 * upper:g} % band ({discharge.shape[1]} sets)"
-        )
+        if (lower, upper) == (0.0, 1.0):
+            band_label = f"envelope of the {discharge.shape[1]} sets"
+        else:
+            band_label = (
+                f"{100 * lower:g}-{100 * upper:g} % band ({discharge.shape[1]} sets)"
+            )
         ax.fill_between(
             dates,
             low,
@@ -1202,7 +1290,7 @@ def run_ensemble(
 
     # The caller's values are restored at the end: the ensemble is an analysis,
     # not a change of the project's parameters.
-    saved = parameters.parameters["value"].copy()
+    saved = [_copy_value(param.value) for param in parameters]
     saved_allow_changing = list(parameters.allow_changing)
 
     bundles = [_Bundle(model, parameters, forcing)]
@@ -1231,7 +1319,8 @@ def run_ensemble(
         else:
             results = _run_threaded(bundles, jobs, context, on_done)
     finally:
-        parameters.parameters["value"] = saved
+        for param, value in zip(parameters, saved):
+            param.value = value
         parameters.allow_changing = saved_allow_changing
 
     return _assemble(ensemble, jobs, results)
@@ -1246,34 +1335,67 @@ def _observed_series(observations: Any) -> pd.Series:
     return series[~series.index.duplicated()]
 
 
-def _coverage_row(observed: pd.Series, low: pd.Series, high: pd.Series) -> dict:
+def _tail_shares(lower: float, upper: float, n_sets: int) -> tuple[float, float]:
+    """The share of a band's distribution left out below and above it.
+
+    ``lower`` and ``1 - upper`` for a quantile band. An edge at 0 or 1 is an
+    extreme of the sets, which a new member passes with a chance of
+    ``1 / (n + 1)``: the envelope of ``n`` sets holds ``(n - 1) / (n + 1)``.
+    """
+    edge = 1.0 / (n_sets + 1)
+    return (lower if lower > 0 else edge, 1.0 - upper if upper < 1 else edge)
+
+
+def _coverage_row(
+    observed: pd.Series,
+    low: pd.Series,
+    high: pd.Series,
+    tails: tuple[float, float],
+) -> dict:
     """The coverage figures of one window (see EnsembleRun.coverage)."""
     valid = observed.notna().to_numpy()
     obs = observed.to_numpy()[valid]
     low = low.to_numpy()[valid]
     high = high.to_numpy()[valid]
+    nominal = 1.0 - tails[0] - tails[1]
     if not len(obs):
         return {
+            "nominal": nominal,
             "coverage": np.nan,
             "below": np.nan,
             "above": np.nan,
             "band_width": np.nan,
             "relative_width": np.nan,
+            "interval_score": np.nan,
+            "relative_interval_score": np.nan,
             "coverage_high": np.nan,
             "coverage_low": np.nan,
             "n": 0,
         }
     inside = (obs >= low) & (obs <= high)
-    width = float(np.mean(high - low))
+    widths = high - low
+    width = float(np.mean(widths))
+    # Gneiting & Raftery (2007), eq. 43, with one tail share per side so that
+    # asymmetric bands and envelope edges are scored consistently.
+    score = float(
+        np.mean(
+            widths
+            + np.maximum(low - obs, 0.0) / tails[0]
+            + np.maximum(obs - high, 0.0) / tails[1]
+        )
+    )
     mean_obs = float(np.mean(obs))
     flows_high = obs > np.quantile(obs, 0.9)
     flows_low = obs < np.quantile(obs, 0.1)
     return {
+        "nominal": nominal,
         "coverage": float(inside.mean()),
         "below": float((obs < low).mean()),
         "above": float((obs > high).mean()),
         "band_width": width,
         "relative_width": width / mean_obs if mean_obs > 0 else np.nan,
+        "interval_score": score,
+        "relative_interval_score": score / mean_obs if mean_obs > 0 else np.nan,
         "coverage_high": (
             float(inside[flows_high].mean()) if flows_high.any() else np.nan
         ),
@@ -1360,8 +1482,8 @@ class _Bundle:
                 item_name="setup_factory",
                 reason="Invalid factory return value",
             )
-        names = list(reference.parameters["name"])
-        if list(parameters.parameters["name"]) != names:
+        names = [param.full_name for param in reference]
+        if [param.full_name for param in parameters] != names:
             raise ConfigurationError(
                 "The parameter set built by setup_factory does not hold the same "
                 "parameters as the one given to run_ensemble; the factory must "
@@ -1369,9 +1491,8 @@ class _Bundle:
                 item_name="setup_factory",
                 reason="Mismatching parameter sets",
             )
-        parameters.parameters["value"] = (
-            reference.parameters["value"].copy().set_axis(parameters.parameters.index)
-        )
+        for param, ref in zip(parameters, reference):
+            param.value = _copy_value(ref.value)
         return cls(model, parameters, forcing)
 
     def prepare(self, forcing_parameters: list[str]) -> None:
@@ -1547,7 +1668,7 @@ def _assemble(
         scores.columns.names = ["period", "transform", "metric"]
 
     return EnsembleRun(
-        ensemble=ParameterEnsemble(table, ranges=ensemble.ranges, name=ensemble.name),
+        ensemble=ensemble._like(table),
         discharge=discharge,
         scores=scores,
         skipped=pd.DataFrame(skipped, columns=[SET_ID, "reason"]),

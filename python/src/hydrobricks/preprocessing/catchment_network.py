@@ -1151,7 +1151,7 @@ class CatchmentNetwork:
         catchment = self.catchment
         map_ids = catchment.map_subbasin_ids
         unit_map = catchment.map_unit_ids
-        unit_ids = catchment.hydro_units.hydro_units["id"].iloc[:, 0].to_numpy()
+        unit_ids = catchment.hydro_units.get("id")
         values: list[int] = []
         spanning: list[str] = []
         outside: list[int] = []
@@ -1189,8 +1189,4 @@ class CatchmentNetwork:
 
     def _set_subbasin_column(self, values: np.ndarray) -> None:
         hydro_units = self.catchment.hydro_units
-        column = hydro_units.SUBBASIN_COLUMN
-        if hydro_units.has(column):
-            hydro_units.hydro_units[(column, "-")] = values
-        else:
-            hydro_units.add_property((column, "-"), values)
+        hydro_units.add_property(hydro_units.SUBBASIN_COLUMN, values, "-")

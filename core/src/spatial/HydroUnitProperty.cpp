@@ -16,13 +16,21 @@ HydroUnitProperty::HydroUnitProperty(string name, string valueString, string uni
       _value(NAN_D),
       _valueString(std::move(valueString)) {}
 
+namespace {
+
+bool IsDegrees(std::string_view unit) {
+    return unit == "degrees" || unit == "degree" || unit == "deg" || unit == "°";
+}
+
+}  // namespace
+
 double HydroUnitProperty::GetValue(std::string_view unit) const {
     // An empty requested unit means "native units": return the stored value as-is.
     if (unit.empty() || _unit == unit) {
         return _value;
     }
-    if (_unit == "degrees" || _unit == "degree" || _unit == "deg" || _unit == "°") {
-        if (unit == "degrees" || _unit == "degree" || unit == "deg" || _unit == "°") {
+    if (IsDegrees(_unit)) {
+        if (IsDegrees(unit)) {
             return _value;
         }
         if (unit == "radians" || unit == "rad") {

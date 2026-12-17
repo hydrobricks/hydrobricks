@@ -492,7 +492,7 @@ def test_the_continuous_models_accept_a_sub_daily_step(tmp_path):
     for model_class in (models.PrevahUniBE, models.HBV96, models.Socont):
         sub, units = _daily_only_units(tmp_path)
         # Socont reads the slope of each unit; the others ignore the property.
-        units.add_property(("slope", "degree"), np.array([10.0]))
+        units.add_property("slope", np.array([10.0]), "degree")
         model = model_class()
         model.setup(
             spatial_structure=units,
@@ -583,7 +583,7 @@ def test_computed_pet_is_an_amount_per_step(tmp_path):
     is what lets a calibrated model keep its evaporation when the step is refined.
     """
     sub, units = _daily_only_units(tmp_path)
-    units.add_property(("latitude", "degree"), np.array([46.4]))
+    units.add_property("latitude", np.array([46.4]), "degree")
 
     totals = {}
     for freq, n in (("D", 60), ("h", 60 * 24)):

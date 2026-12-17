@@ -54,6 +54,17 @@ CMake options: `BUILD_TESTS` (ON), `BUILD_CLI` (ON), `BUILD_PYBINDINGS` (ON), `U
 `USE_LTO` (ON, link-time optimization for the optimized configurations), `USE_PGO` (off, profile-guided
 optimization; see the sequence in `ci/pgo_training.py`).
 
+### Documentation
+
+The user documentation (Sphinx, published on Read the Docs) lives in `docs/` and is built from the
+sources in `python/src` (the C++ extension is mocked), so update it in the same change as the code it
+describes. Design notes that are not part of the documentation go in `design/`.
+
+```bash
+pip install -r docs/requirements.txt sphinx
+python -m sphinx -b html docs docs/_build/html
+```
+
 ## Architecture
 
 ### Two-layer design

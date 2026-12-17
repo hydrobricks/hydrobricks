@@ -9,7 +9,7 @@ import pandas as pd
 
 from hydrobricks._exceptions import ConfigurationError, DataError, DependencyError
 from hydrobricks._optional import HAS_PYPROJ, HAS_SHAPELY, gpd
-from hydrobricks._units import Unit, convert_unit, get_unit_enum
+from hydrobricks._units import Unit, convert_unit, csv_has_units_row, get_unit_enum
 
 if TYPE_CHECKING:
     from hydrobricks.catchment import Catchment
@@ -334,9 +334,7 @@ def read_glacier_table(path: str | Path) -> pd.DataFrame:
     pd.DataFrame
         The table, with plain column names.
     """
-    second_row = pd.read_csv(path, header=None, nrows=2, dtype=str).iloc[-1]
-    has_units = any(not _is_number(cell) for cell in second_row)
-    if has_units:
+    if csv_has_units_row(path):
         return flatten_glacier_table(pd.read_csv(path, header=[0, 1]), warn=False)
     return pd.read_csv(path)
 
@@ -376,16 +374,6 @@ def save_glacier_table(df: pd.DataFrame, path: str | Path) -> None:
         Path to the CSV file.
     """
     glacier_table_with_units(df).to_csv(path, index=False)
-
-
-def _is_number(cell: object) -> bool:
-    if pd.isna(cell):
-        return True
-    try:
-        float(cell)
-    except (TypeError, ValueError):
-        return False
-    return True
 
 
 def initialize_glacier_cover(

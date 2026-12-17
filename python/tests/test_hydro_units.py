@@ -141,6 +141,45 @@ def test_set_connectivity():
     assert hydro_units.settings.get_lateral_connection_count() == 359
 
 
+def test_set_connectivity_from_a_file_without_units_row(tmp_path):
+    # The first data row must not be taken for a units row (and skipped).
+    table = pd.read_csv(RHONE_CONNECT, skiprows=[1])
+    table.to_csv(tmp_path / "connectivity.csv", index=False)
+    hydro_units = hb.HydroUnits()
+    hydro_units.load_from_csv(RHONE_HUS)
+    hydro_units.set_connectivity(tmp_path / "connectivity.csv")
+    assert hydro_units.settings.get_lateral_connection_count() == 359
+
+
+def test_set_connectivity_with_unit_columns_is_deprecated():
+    table = pd.read_csv(RHONE_CONNECT, header=[0, 1])
+    hydro_units = hb.HydroUnits()
+    hydro_units.load_from_csv(RHONE_HUS)
+    with pytest.warns(DeprecationWarning):
+        hydro_units.set_connectivity(table)
+    assert hydro_units.settings.get_lateral_connection_count() == 359
+
+
+@pytest.mark.parametrize(
+    "content, expected",
+    [
+        ("id,connectivity\n-,-\n1,{2: 1.0}\n", True),
+        ("id,connectivity\n1,{2: 1.0}\n", False),
+        ("elevation,glacier_area\nm,m2\n1600,0\n", True),
+        ("elevation,glacier_area\n1600,0\n", False),
+        ("elevation,glacier_area\nm,\n1600,0\n", True),
+        ("elevation,glacier_area\n,0\n", False),
+        ("elevation,glacier_area\n", False),
+    ],
+)
+def test_csv_has_units_row(tmp_path, content, expected):
+    from hydrobricks._units import csv_has_units_row
+
+    path = tmp_path / "table.csv"
+    path.write_text(content)
+    assert csv_has_units_row(path) is expected
+
+
 def test_initialize_from_land_cover_change_double_application_raises():
     """Driving the generic cover negative (e.g. initializing a cover twice) raises a
     clear error rather than a bare assertion deeper in the build."""

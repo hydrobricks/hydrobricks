@@ -705,7 +705,9 @@ The catchment must already have a DEM and hydro units defined before this step
   length; default ``False``.
 * ``precision`` — number of decimal places for connectivity fractions; default ``3``.
 
-The result is a ``DataFrame``; save it to CSV for later use:
+The result is a ``DataFrame`` with an ``id`` column (the hydro unit ids) and a
+``connectivity`` column (a dictionary mapping each downstream hydro unit id to its
+share of the outflow); save it to CSV for later use:
 
 .. code-block:: python
 
@@ -716,6 +718,9 @@ When setting up the model, load it into the ``HydroUnits`` object:
 .. code-block:: python
 
    hydro_units.set_connectivity('path/to/connectivity.csv')
+
+The file can have a second header row with the units (``-,-``), as the files written
+by earlier versions do, or not.
 
 or declare the file in a :ref:`project file <project-files-lateral>`
 (``hydro_units.connectivity``).

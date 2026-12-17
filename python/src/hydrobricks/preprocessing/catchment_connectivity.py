@@ -71,7 +71,10 @@ class CatchmentConnectivity:
         Returns
         -------
         pd.DataFrame
-            DataFrame with connectivity information for each hydro unit.
+            DataFrame with an ``id`` column (the hydro unit ids) and a
+            ``connectivity`` column (a dict mapping each downstream hydro unit id to
+            its share of the outflow). It can be passed to
+            :meth:`HydroUnits.set_connectivity`, or saved with ``to_csv``.
         """
         if not HAS_PYSHEDS:
             raise DependencyError(
@@ -115,12 +118,14 @@ class CatchmentConnectivity:
             )
 
         # Create a dataframe with the hydro units IDs and a column of empty dictionaries
-        df = self.catchment.hydro_units.to_dataframe(with_units=True)[[("id", "-")]]
-        df[("connectivity", "-")] = [{} for _ in range(len(df))]
+        unit_ids = self.catchment.hydro_units.get("id")
+        df = pd.DataFrame(
+            {"id": unit_ids, "connectivity": [{} for _ in range(len(unit_ids))]}
+        )
 
         # Loop over every hydro unit id and compute the flow accumulation
         flow_acc_tot = np.zeros_like(self.catchment.map_unit_ids)
-        for unit_id in df[("id", "-")]:
+        for unit_id in df["id"]:
             mask_unit = self.catchment.map_unit_ids == unit_id
             flow_acc = grid.accumulation(
                 flow_dir, mask=mask_unit, routing="d8", nodata_out=np.float64(0)
@@ -148,7 +153,7 @@ class CatchmentConnectivity:
             pd.Series
                 Updated row with key 0 removed if present.
             """
-            connectivity = row[("connectivity", "-")]
+            connectivity = row["connectivity"]
             if not connectivity:
                 return row
 
@@ -175,8 +180,8 @@ class CatchmentConnectivity:
             pd.Series
                 Updated row with neighbor connectivity added if needed.
             """
-            unit_id = row[("id", "-")]
-            connectivity = row[("connectivity", "-")]
+            unit_id = row["id"]
+            connectivity = row["connectivity"]
             if connectivity:
                 return row
 
@@ -193,7 +198,7 @@ class CatchmentConnectivity:
                     self.catchment.map_unit_ids[dilated_mask] == neighbor_id
                 )
 
-            row[("connectivity", "-")] = connectivity
+            row["connectivity"] = connectivity
             return row
 
         def _normalize_row(connect: dict) -> dict:
@@ -268,14 +273,14 @@ class CatchmentConnectivity:
             pd.Series
                 Updated row with normalized connectivity.
             """
-            connectivity = row[("connectivity", "-")]
+            connectivity = row["connectivity"]
             if not connectivity:
                 return row
 
             # If the maximum connectivity leaves the catchment, nullify the connectivity
             max_key = max(connectivity, key=connectivity.get)
             if max_key == 0 and not force_connectivity:
-                row[("connectivity", "-")] = {}
+                row["connectivity"] = {}
                 return row
 
             # Remove the key 0 if it exists
@@ -294,7 +299,7 @@ class CatchmentConnectivity:
             # Round the connectivity values
             connectivity = _round_and_normalize_row(connectivity, precision)
 
-            row[("connectivity", "-")] = connectivity
+            row["connectivity"] = connectivity
             return row
 
         def keep_highest_connectivity(row: pd.Series) -> pd.Series:
@@ -314,19 +319,19 @@ class CatchmentConnectivity:
             pd.Series
                 Updated row with only highest connectivity kept.
             """
-            connectivity = row[("connectivity", "-")]
+            connectivity = row["connectivity"]
             if not connectivity:
                 return row
 
             # If the maximum connectivity leaves the catchment, nullify the connectivity
             max_key = max(connectivity, key=connectivity.get)
             if max_key == 0 and not force_connectivity:
-                row[("connectivity", "-")] = {}
+                row["connectivity"] = {}
                 return row
 
             # Keep only the highest connectivity
             connectivity = {max_key: 1.0}
-            row[("connectivity", "-")] = connectivity
+            row["connectivity"] = connectivity
             return row
 
         if force_connectivity:
@@ -356,7 +361,7 @@ class CatchmentConnectivity:
 
         # Add the connectivity to the hydro units
         self.catchment.hydro_units.add_property(
-            "connectivity", df[("connectivity", "-")].to_numpy(), "-"
+            "connectivity", df["connectivity"].to_numpy(), "-"
         )
 
         return df
@@ -383,9 +388,7 @@ class CatchmentConnectivity:
         # Map each unit id to its (mutable) connectivity dict for O(1) lookups.
         # The dicts are shared with the DataFrame, so mutating them updates df
         # in place and avoids a full-DataFrame scan per cell.
-        connect_by_id = dict(
-            zip(df[("id", "-")].values, df[("connectivity", "-")].values)
-        )
+        connect_by_id = dict(zip(df["id"].values, df["connectivity"].values))
 
         # D8 flow direction codes mapped to (row, col) offsets:
         # [N,  NE,  E, SE, S, SW, W, NW]

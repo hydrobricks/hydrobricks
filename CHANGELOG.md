@@ -25,10 +25,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `HydroUnits.add_property(name, values, unit)`: the name and the unit are given apart (the `(name, unit)` pair is deprecated), and an existing property is replaced instead of duplicated.
 - The known hydro unit properties are converted to a standard unit when they are added: area in m2, elevations in m, slope, aspect and coordinates in degrees. An elevation in km now works; a unit that cannot be converted to the standard one is rejected.
 - The glacier tables (the profile of `compute_initial_ice_thickness` and `compute_lookup_table`, and the thickness change of `compute_ice_thickness_change`) have plain column names, in the units of `hb.preprocessing.GLACIER_TABLE_UNITS`. Profile files may have a units row, whose values are converted (e.g. an area in km2), or none; `hb.preprocessing.save_glacier_table()` and `read_glacier_table()` write and read them. Tables with (name, unit) columns are still accepted, with a deprecation warning. Existing lookup-table caches built from profile files are still used.
+- `Catchment.calculate_connectivity()` returns plain `id` and `connectivity` columns, so `to_csv` now writes a single header row. `HydroUnits.set_connectivity()` reads files with or without the units row; a table with (name, unit) columns is still accepted, with a deprecation warning.
 - Faster forcing preparation, with identical values: the station data are spatialized for all hydro units at once (monthly gradients on 2000 units and 40 years: 50 s to 0.3 s), and the PET no longer spends most of its time in pyet's day-of-year computation, which formats every date as text (Hamon on the same units: 433 s to 15 s).
 
 ### Fixed
 
+- `HydroUnits.set_connectivity()` always skipped the second line of a file, taking it for the units row: a connectivity file without one lost its first hydro unit.
 - Ensemble selection: `dedup_tol`, the warning on nearly identical sets and `ParameterEnsemble.spread()` measured log-scaled parameters in real units, so a parameter spanning several decades counted as identical over all but its top one. They now measure every parameter in the space it was sampled in.
 
 

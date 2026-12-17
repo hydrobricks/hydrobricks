@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 from enum import StrEnum, auto
+from pathlib import Path
 
 import pandas as pd
 
@@ -351,3 +352,37 @@ def remove_chars(input_string: str, chars_to_remove: str) -> str:
             result += char
 
     return result
+
+
+def csv_has_units_row(path: str | Path) -> bool:
+    """
+    Whether the second row of a CSV file holds units rather than values.
+
+    hydrobricks writes tables with a header row for the names and one for the
+    units. A row is taken as units when none of its filled cells is a number: a row
+    of values has at least one (a cell can hold text, such as a connectivity
+    dictionary, but an id or a value is numeric).
+
+    Parameters
+    ----------
+    path
+        Path to the CSV file.
+
+    Returns
+    -------
+    bool
+        True if the file has a second header row with the units.
+    """
+    rows = pd.read_csv(path, header=None, nrows=2, dtype=str, keep_default_na=False)
+    if len(rows) < 2:
+        return False
+    cells = [cell for cell in rows.iloc[1] if cell.strip() != ""]
+    return bool(cells) and not any(_is_number(cell) for cell in cells)
+
+
+def _is_number(cell: str) -> bool:
+    try:
+        float(cell)
+    except ValueError:
+        return False
+    return True

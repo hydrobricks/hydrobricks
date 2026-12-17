@@ -216,9 +216,9 @@ class GlacierEvolutionAreaScaling:
         glacier_df = pd.DataFrame(
             [[unit_id, area, 0.0] for unit_id, area in glacier_patches],
             columns=[
-                ("hydro_unit_id", "-"),
-                ("glacier_area", "m2"),
-                ("glacier_thickness", "m"),
+                "hydro_unit_id",
+                "glacier_area",
+                "glacier_thickness",
             ],
         )
 
@@ -226,7 +226,7 @@ class GlacierEvolutionAreaScaling:
 
         # Update the dataframe with the ice thickness
         for i_row, (idx, row) in enumerate(glacier_df.iterrows()):
-            unit_id = row[("hydro_unit_id", "-")]
+            unit_id = row["hydro_unit_id"]
 
             # Get the ice thickness for the corresponding band and unit
             mask_unit = catchment.map_unit_ids == unit_id
@@ -242,7 +242,7 @@ class GlacierEvolutionAreaScaling:
             else:
                 mean_thickness = 0.0
 
-            glacier_df.at[idx, ("glacier_thickness", "m")] = mean_thickness
+            glacier_df.at[idx, "glacier_thickness"] = mean_thickness
 
         self.glacier_df = glacier_df
 
@@ -264,10 +264,10 @@ class GlacierEvolutionAreaScaling:
         self.px_ice_we = np.vstack([self.px_ice_we, new_rows])
 
         # Extract the relevant columns
-        initial_areas_m2 = self.glacier_df[("glacier_area", "m2")].values
-        initial_we_mm = self.glacier_df[("glacier_thickness", "m")].values
+        initial_areas_m2 = self.glacier_df["glacier_area"].values
+        initial_we_mm = self.glacier_df["glacier_thickness"].values
         initial_we_mm = initial_we_mm * ICE_WE * 1000
-        hydro_unit_ids = self.glacier_df[("hydro_unit_id", "-")].values
+        hydro_unit_ids = self.glacier_df["hydro_unit_id"].values
 
         self.hydro_unit_ids = hydro_unit_ids
         self.we = np.zeros((nb_increments + 1, len(hydro_unit_ids)))

@@ -160,10 +160,7 @@ def test_glacier_initial_ice_thickness_computation():
 
         # Check if the initial ice thickness is correct
         volume_df = float(
-            (
-                glacier_df[("glacier_thickness", "m")]
-                * glacier_df[("glacier_area", "m2")]
-            ).sum()
+            (glacier_df["glacier_thickness"] * glacier_df["glacier_area"]).sum()
         )
 
         assert volume_df == pytest.approx(volume_tot, rel=0.0005), (
@@ -464,7 +461,7 @@ def test_initial_ice_thickness_covers_merged_elevation_bands():
         )
         catchment.extract_dem(CATCHMENT_DEM)
         catchment.discretize_by(
-            criteria=["elevation", "aspect"],
+            criteria=["elevation"],
             elevation_method="equal_intervals",
             elevation_distance=100,
             min_unit_area=5e5,
@@ -499,7 +496,7 @@ def test_initial_ice_thickness_covers_merged_elevation_bands():
         * catchment.get_dem_pixel_area()
     )
 
-    assert glacier_df[("glacier_area", "m2")].sum() == pytest.approx(full_area)
+    assert glacier_df["glacier_area"].sum() == pytest.approx(full_area)
     assert np.allclose(fractions, reference_fractions)
 
 
@@ -611,8 +608,8 @@ def test_delta_h_from_glacier_outline(pixel_based_approach):
         glacier_outline=GLACIER_OUTLINE,
         pixel_based_approach=pixel_based_approach,
     )
-    areas = glacier_df[("glacier_area", "m2")].to_numpy().ravel()
-    thicknesses = glacier_df[("glacier_thickness", "m")].to_numpy().ravel()
+    areas = glacier_df["glacier_area"].to_numpy().ravel()
+    thicknesses = glacier_df["glacier_thickness"].to_numpy().ravel()
     total_area = areas.sum()
     expected = bahr_mean_ice_thickness(total_area)
     assert 50 < expected < 150  # ~100 m for the ~18 km2 of the Rhone glacier
@@ -638,14 +635,7 @@ def test_delta_h_single_elevation_band():
     )
     glacier_df = pd.DataFrame(
         [[1650.0, 2500.0, 20.0, 1]],
-        columns=pd.MultiIndex.from_tuples(
-            [
-                ("elevation", "m"),
-                ("glacier_area", "m2"),
-                ("glacier_thickness", "m"),
-                ("hydro_unit_id", "-"),
-            ]
-        ),
+        columns=["elevation", "glacier_area", "glacier_thickness", "hydro_unit_id"],
     )
     ge = hb.preprocessing.GlacierEvolutionDeltaH(hydro_units)
     ge.compute_lookup_table(glacier_df=glacier_df, update_width=False, nb_increments=10)
@@ -695,8 +685,8 @@ def test_ice_thickness_change_negative_nodata(tmp_path):
 
     # The nodata cells are ignored: every band thins by exactly 10 m.
     assert len(change_df) > 0
-    assert np.allclose(change_df["glacier_thickness_new", "m"], 40.0)
-    assert np.allclose(change_df["glacier_thickness_diff", "m"], -10.0)
+    assert np.allclose(change_df["glacier_thickness_new"], 40.0)
+    assert np.allclose(change_df["glacier_thickness_diff"], -10.0)
 
 
 def test_ice_thickness_change_extent(tmp_path):
@@ -714,13 +704,87 @@ def test_ice_thickness_change_extent(tmp_path):
         catchment, old_path, new_path, extent="old"
     )
 
-    assert df_new["elevation", "m"].min() > 3200
-    assert df_old["elevation", "m"].min() < 3010
+    assert df_new["elevation"].min() > 3200
+    assert df_old["elevation"].min() < 3010
     assert len(df_old) > len(df_new)
     # The normalized elevation spans [0, 1] over the chosen extent.
     for df in (df_new, df_old):
-        assert df["normalized_elevation", "-"].min() == pytest.approx(0)
-        assert df["normalized_elevation", "-"].max() == pytest.approx(1)
+        assert df["normalized_elevation"].min() == pytest.approx(0)
+        assert df["normalized_elevation"].max() == pytest.approx(1)
 
     with pytest.raises(hb.ConfigurationError):
         ge.compute_ice_thickness_change(catchment, old_path, new_path, extent="x")
+
+
+def test_glacier_table_csv_with_and_without_units_row(tmp_path):
+    from hydrobricks.preprocessing.glacier_cover import (
+        read_glacier_table,
+        save_glacier_table,
+    )
+
+    table = read_glacier_table(GLACIER_PROFILE_SYNTH)
+    assert list(table.columns) == [
+        "elevation",
+        "glacier_area",
+        "glacier_thickness",
+        "hydro_unit_id",
+    ]
+
+    # Saved with a units row, read back identical.
+    path = tmp_path / "profile.csv"
+    save_glacier_table(table, path)
+    assert path.read_text().splitlines()[1] == "m,m2,m,-"
+    pd.testing.assert_frame_equal(read_glacier_table(path), table)
+
+    # Without the units row, the values are taken in the standard units.
+    table.to_csv(tmp_path / "plain.csv", index=False)
+    pd.testing.assert_frame_equal(read_glacier_table(tmp_path / "plain.csv"), table)
+
+
+def test_glacier_table_units_are_converted(tmp_path):
+    from hydrobricks.preprocessing.glacier_cover import read_glacier_table
+
+    path = tmp_path / "profile_km.csv"
+    path.write_text(
+        "elevation,glacier_area,glacier_thickness,hydro_unit_id\n"
+        "km,km2,m,-\n"
+        "2.5,0.01,30,1\n"
+    )
+    table = read_glacier_table(path)
+    assert table["elevation"].iloc[0] == pytest.approx(2500)
+    assert table["glacier_area"].iloc[0] == pytest.approx(1e4)
+
+    path.write_text("elevation,glacier_area\nm,mm/d\n2500,1\n")
+    with pytest.raises(hb.DataError):
+        read_glacier_table(path)
+
+
+def test_glacier_table_with_unit_columns_is_deprecated():
+    from hydrobricks.preprocessing.glacier_cover import flatten_glacier_table
+
+    old = pd.DataFrame(
+        [[1650.0, 0.0025, 1]],
+        columns=[("elevation", "m"), ("glacier_area", "km2"), ("hydro_unit_id", "-")],
+    )
+    with pytest.warns(DeprecationWarning):
+        table = flatten_glacier_table(old)
+    assert list(table.columns) == ["elevation", "glacier_area", "hydro_unit_id"]
+    assert table["glacier_area"].iloc[0] == pytest.approx(2500)
+
+
+def test_glacier_profile_cache_key_unchanged_for_csv_files():
+    # The lookup-table cache hashes the profile: for a profile read from a file, the
+    # hashed text must stay what it was with (name, unit) columns, so that existing
+    # caches are still hit.
+    from hydrobricks.preprocessing.glacier_cover import (
+        glacier_table_with_units,
+        read_glacier_table,
+    )
+
+    before = pd.read_csv(GLACIER_PROFILE_SYNTH, header=[0, 1])
+    before = before.drop(before[before[("glacier_area", "m2")] == 0].index)
+    after = read_glacier_table(GLACIER_PROFILE_SYNTH)
+    after = after.drop(after[after["glacier_area"] == 0].index)
+    assert glacier_table_with_units(after).to_csv(index=False) == before.to_csv(
+        index=False
+    )

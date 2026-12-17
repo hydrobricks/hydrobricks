@@ -11,7 +11,7 @@ Project files
 .. autofunction:: hydrobricks.load_project
 
 .. autoclass:: Project
-   :members: setup, run, calibrate
+   :members: setup, run, calibrate, run_ensemble, ensemble_coverage, parameter_sets_file
    :show-inheritance:
 
 .. _api_study:
@@ -78,6 +78,9 @@ ParameterSet
    :members:
    :undoc-members:
    :show-inheritance:
+
+.. autoclass:: Parameter
+   :members:
 
 .. _api_forcing:
 
@@ -174,6 +177,23 @@ Trainer
 .. autofunction:: hydrobricks.trainer.get_best
 
 .. autofunction:: hydrobricks.trainer.get_results
+
+.. _api_ensemble:
+
+Parameter ensembles
+-------------------
+
+.. automodule:: hydrobricks.ensemble
+
+.. autoclass:: hydrobricks.ParameterEnsemble
+   :members:
+   :show-inheritance:
+
+.. autoclass:: hydrobricks.EnsembleRun
+   :members:
+   :show-inheritance:
+
+.. autofunction:: hydrobricks.run_ensemble
 
 Evaluation (auxiliary observations)
 -----------------------------------

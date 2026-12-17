@@ -244,7 +244,8 @@ Additional keyword arguments control each criterion independently:
    computation marks it -1, and the border of the DEM is NaN. Such cells belong
    to no direction, so they are gathered in a ``FLAT`` class, which is created
    only when they exist. Without it their area would be dropped from the
-   catchment altogether.
+   catchment altogether. The ``melt:degree_day_aspect`` process melts ``FLAT``
+   units with the east/west degree-day factor.
 
    ``flat_slope_threshold`` widens that class to the cells whose slope is too
    gentle for their aspect to mean anything. It defaults to 3°, where two
@@ -885,8 +886,19 @@ automatically from the non-zero thickness pixels.
 **From a glacier outline only**
 
 When no thickness data is available, supply a glacier outline shapefile instead.
-Ice thickness is then estimated per elevation band using the
-:cite:t:`Bahr1997` volume–area formula.
+The ice volume is then estimated from the total glacier area :math:`A` with the
+:cite:t:`Bahr1997` volume–area scaling for valley glaciers,
+
+.. math::
+
+   V = c \, A^{\gamma}, \qquad c = 0.034\ \mathrm{km}^{3-2\gamma}, \quad \gamma = 1.375
+
+(:math:`V` in km³, :math:`A` in km²), and every glacierized band (and, with
+``pixel_based_approach=True``, every glacier pixel) gets the mean thickness
+:math:`V / A`, about 100 m for an 18 km² glacier. The estimate is applied to the
+summed area of all the glaciers of the catchment: for several separate glaciers it
+overestimates the volume, as the scaling is not linear. Prefer an ice thickness
+raster when one is available.
 
 .. code-block:: python
 
@@ -908,8 +920,12 @@ Ice thickness is then estimated per elevation band using the
   thickness raster is available.
 * ``elevation_bands_distance`` — spacing between elevation bands in meters;
   default ``10``.
-* ``pixel_based_approach`` — if ``True`` *(default)*, glacier area evolution uses
-  the topography; otherwise uses the :cite:t:`Bahr1997` formula at each step.
+* ``pixel_based_approach`` — if ``True`` *(default)*, the ice is melted pixel by
+  pixel and the glacier area of each band is the area of the pixels that keep some
+  ice. Otherwise the area of each band shrinks with its thinning by the width
+  scaling of :cite:t:`Seibert2018` (Eq. 7, after :cite:t:`Bahr1997`),
+  :math:`A = A_{\mathrm{ref}} \, (h / h_{\mathrm{ref}})^{0.5}`, configured by
+  ``update_width`` and ``update_width_reference`` of ``compute_lookup_table()``.
 * ``land_cover`` — name of the glacier land cover to initialize; if ``None``
   *(default)*, the single land cover of type ``glacier`` is detected automatically.
 * ``initialize_cover`` — if ``True`` *(default)*, the glacier land-cover fractions of
@@ -929,9 +945,16 @@ Ice thickness is then estimated per elevation band using the
 
 * ``catchment`` — required when ``pixel_based_approach=True``.
 * ``nb_increments`` — number of melt increments in the table; default ``200``.
-* ``update_width`` — whether to update glacier width at each increment per
-  Eq. 7 of :cite:t:`Seibert2018`; default ``True``.
+* ``update_width`` — whether to apply the width scaling (Eq. 7 of
+  :cite:t:`Seibert2018`) at each increment, the ice thickness of the band being
+  raised to conserve its mass; default ``True``. With ``False``, the band areas are
+  kept during the melt increments (a band only disappears once its ice is gone)
+  and the width scaling is applied to the final table, as in :cite:t:`Seibert2018`.
   Ignored when ``pixel_based_approach=True``.
+* ``update_width_reference`` — the reference state of the width scaling:
+  ``'initial'`` *(default)* scales from the initial area and thickness of the band,
+  ``'previous'`` from those of the previous increment. Ignored when
+  ``pixel_based_approach=True`` or ``update_width=False``.
 
 **Calibrating the delta-h profile from two surveys (optional)**
 
@@ -968,8 +991,18 @@ can be derived from the data and used instead:
 * ``smooth_window`` — window size for 1-D rolling smoothing applied to the
   aggregated thinning curve before normalization; ``None`` disables smoothing;
   default ``5``.
-* ``nodata`` — value to treat as no-data in the input rasters (replaced with NaN);
+* ``nodata`` — value to treat as no-data in the input rasters (replaced with NaN,
+  so that these cells are ignored; negative values such as ``-9999`` are supported);
   default ``None``.
+* ``extent`` — the glacier extent the profile spans, which should match the state
+  the simulation starts from:
+
+  - ``'new'`` *(default)* — the bands still glacierized in the more recent survey,
+    for a simulation starting from the recent state. The bands where the glacier
+    vanished are dropped, as their change only measures the ice that was left there.
+  - ``'old'`` — all the bands glacierized in the earlier survey, for a simulation
+    starting from the earlier state. The vanished bands are kept, so the profile
+    reaches the old terminus (their change is a lower bound of the actual thinning).
 
 The method returns a ``DataFrame`` with the normalized thinning profile (columns
 ``dh`` and ``normalized_elevation``) that is passed directly to
@@ -996,6 +1029,14 @@ On subsequent runs, skip recomputation and load the saved files:
    changes = actions.ActionGlacierEvolutionDeltaH()
    changes.load_from_csv('path/to/output/dir/')
    model.add_action(changes)
+
+.. note::
+
+   The initial glacier area of each hydro unit in the lookup table must match the
+   glacier cover of the model. ``model.add_action()`` raises a ``ModelError`` when it
+   does not (the logged error names the hydro unit and both areas), e.g. for a table
+   computed on another discretization or with another glacier extent: recompute the
+   table on the hydro units used by the model.
 
 
 .. _glacier_lookup_area_scaling:

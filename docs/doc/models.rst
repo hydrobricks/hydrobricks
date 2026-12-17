@@ -61,6 +61,12 @@ Snow / Glacier melt
 
 The melt model is selected via the ``snow_melt_process`` option. See
 :ref:`melt models <melt-models>` for the governing equations of each option.
+In every model, ``snow_melt_process=None`` builds no snowpack at all; a ``glacier``
+cover then raises an error, as the glacier melts only when snow-free. The other snow
+options (``snow_rain_process``, ``snow_redistribution``,
+``snow_redistribution_liquid_water``, ``snow_sublimation_process``,
+``snow_water_retention_process``, ``snow_refreezing_process`` and
+``rain_to_snowpack``) are also accepted by every model; only their defaults differ.
 
 **Simple degree-day method** (``melt:degree_day``)
 
@@ -78,7 +84,9 @@ The melt model is selected via the ``snow_melt_process`` option. See
 **Aspect-based degree-day method** (``melt:degree_day_aspect``)
 
 The melt model uses aspect-specific factors to account for the influence of slope 
-orientation on melt rates. It includes the following parameters:
+orientation on melt rates. ``FLAT`` hydro units use the east/west factor, and the
+intercardinal classes (``NE``, ``NW``, ``SE``, ``SW``) the mean of the neighbouring
+factors (see :ref:`processes <processes>`). It includes the following parameters:
 
 * ``<component>:degree_day_factor_n`` *(mm/d/°C, no default, [0, 20])*
 
@@ -159,8 +167,9 @@ Snow redistribution
 Snow redistribution simulates lateral transport of snow between hydro units, driven
 by either the SnowSlide method (:cite:t:`Bernhardt2010`) or the conceptual model of
 :cite:t:`Frey2015`. It is activated by setting ``snow_redistribution`` to one of
-``"transport:snow_slide"``, ``"transport:snow_redistribution_frey"`` or
-``"transport:snow_redistribution_frey_dynamic"``. The aliases below (e.g.
+``"transport:snow_slide"``, ``"transport:snow_redistribution_frey"``,
+``"transport:snow_redistribution_frey_dynamic"`` or ``"transport:snow_wflow"`` (the
+gravitational transport of wflow_sbm). The aliases below (e.g.
 ``snow_slide_coeff``) are the same for every model — see the
 :ref:`process formulas and full parameter list <snow-redistribution-processes>`
 on the :ref:`processes page <processes>`.
@@ -185,7 +194,8 @@ Currently available:
   linear reservoirs draining to the outlet (parameters :math:`k_\mathrm{snow}`,
   :math:`k_\mathrm{ice}`), bypassing the soil routine. Ice melt is suppressed while snow
   covers the ice, and the ice is treated as an infinite store by default
-  (``glacier_infinite_storage``). This is the formulation used by both GSM-Socont and HBV.
+  (``glacier_infinite_storage``). This is the formulation used by GSM-Socont, HBV,
+  GR4J and GR6J.
 
 * ``"prevah"`` — the glacier module of :ref:`PREVAH-UniBE <prevah-unibe>`
   (:cite:t:`Viviroli2007b`): the glacierized area is split at the equilibrium line into
@@ -276,6 +286,28 @@ Specific options
   catchments, with an evapotranspiration close to HBV-96's; ``et:power_law`` with
   ``et_beta = 0.5`` and ``infiltration:hbv`` with ``beta_soil = 2`` reproduce the
   original formulations.
+* ``slow_outflow``: outflow of the (first) slow reservoir. ``outflow:linear``
+  (default, :math:`k_{slow} S`) or ``outflow:power_law``
+  (:math:`k_{slow} S (S/A)^{n-1}`, exponent ``slow_exp``: a non-linear reservoir
+  draining ever more slowly as the soil dries; see
+  :ref:`outflow processes <outflow-processes>`). Not in the original model.
+* ``interflow`` (default ``False``): the slow reservoir also drains faster above a
+  storage threshold, :math:`k_{inter} \max(0, S - \theta_{inter})`, to the outlet
+  (``outflow:linear_threshold``, the HBV upper zone / PREVAH interflow): the wet
+  soil drains quickly, the dry one only through the slow outflow. Not in the
+  original model.
+* ``snow_water_retention_process``, ``snow_refreezing_process`` and
+  ``rain_to_snowpack`` (defaults ``None``, ``None`` and ``False``): liquid water
+  held in the snowpack (e.g. ``outflow:snow_holding``, ``cwh``), refreezing of it
+  (e.g. ``refreeze:degree_day``, ``cfr``; needs a retention process) and the rain
+  on a snowpack entering it; see
+  :ref:`snowpack liquid water retention <snow-water-retention>`. Not in the
+  original model.
+* ``routing`` (default ``None``): ``routing:hbv`` routes every flow of each hydro
+  unit to the outlet through the HBV triangular unit hydrograph of base
+  ``maxbas`` days (see :ref:`routing:hbv <routing-processes>`). The catchment-level
+  glacier reservoirs keep draining to the outlet directly. Not in the original
+  model.
 * ``snow_melt_process``: melt model to use; see :ref:`melt models <melt-models>`.
   Default: ``"melt:degree_day"``.
 * ``glacier_infinite_storage`` (default ``True``): treat the glacier ice as an
@@ -383,6 +415,30 @@ Parameters
     :ref:`parameter transforms <parameter-transforms>`).
   - Full name: ``slow_reservoir:response_factor``.
 
+* ``slow_exp`` *(dimensionless, default: 1, [1, 6])*, with ``slow_outflow:
+  outflow:power_law``
+
+  - Exponent :math:`n` of the non-linear slow outflow (1: linear).
+  - Full name: ``slow_reservoir:outflow_exponent``.
+
+* ``k_inter`` *(1/d, no default, [0.0001, 3])*, with ``interflow: True``
+
+  - Response factor of the interflow, the outflow above the threshold.
+  - Full name: ``slow_reservoir:response_factor_threshold``.
+
+* ``inter_thr`` *(mm, default: 0, [0, 100])*, with ``interflow: True``
+
+  - Storage of the slow reservoir above which the interflow drains.
+  - Full name: ``slow_reservoir:threshold``.
+
+
+**Routing (optional)**
+
+* ``maxbas`` *(d, default: 1, [1, 10])*, with ``routing: routing:hbv``
+
+  - Base length of the triangular unit hydrograph.
+  - Full name: ``routing:maxbas``.
+
 
 **Slow reservoir evapotranspiration and infiltration**
 
@@ -471,9 +527,9 @@ GR4J
 
 GR4J (Génie Rural à 4 paramètres Journalier) is a parsimonious daily
 rainfall-runoff model described in :cite:t:`Perrin2003`. It is well suited for
-non-glacierized or weakly glacierized catchments. Snow can optionally be
-accounted for using either the CemaNeige model or a simple degree-day
-approach.
+non-glacierized or weakly glacierized catchments. The snow is accounted for by
+CemaNeige (:cite:t:`Valery2014`) by default, as in airGR's GR4J-CemaNeige; another
+melt model can be chosen, or the snow turned off.
 
 * **Spatial structure**: lumped
 * **Time step**: daily
@@ -484,10 +540,15 @@ Specific options
 
 * ``snow_melt_process``: snow model to use. Options:
 
-  * ``None`` (default): no snow accounting.
-  * ``"melt:cemaneige"``: CemaNeige thermal-state model (recommended for
-    catchments with significant seasonal snow). See :ref:`processes page <processes>`.
+  * ``"melt:cemaneige"`` (default): CemaNeige thermal-state model. See
+    :ref:`processes page <processes>`. It needs the ``temperature`` forcing, and
+    ``temperature_min`` and ``temperature_max`` for the hydro units below 1500 m;
+    its parameters ``Kf`` and ``Cn`` have no default value.
   * ``"melt:degree_day"``: simple degree-day model.
+  * ``"melt:degree_day_aspect"`` and ``"melt:temperature_index"``: degree-day
+    with aspect-dependent factors, and the temperature-index (Hock) melt; see
+    :ref:`melt models <melt-models>`.
+  * ``None``: no snow accounting, the original GR4J (``null`` in project files).
 
 * ``snow_redistribution``: optional snow redistribution process
   (e.g., ``'transport:snow_slide'``).
@@ -496,6 +557,12 @@ Specific options
   water equivalent directly to the atmosphere (``'sublimation:constant'`` or
   ``'sublimation:pet'``). Default ``None``.
   See the :ref:`snow sublimation section <snow-sublimation>`.
+* ``snow_water_retention_process``, ``snow_refreezing_process`` and
+  ``rain_to_snowpack`` (defaults ``None``, ``None`` and ``False``): liquid water
+  held in the snowpack (e.g. ``outflow:snow_holding``), its refreezing (e.g.
+  ``refreeze:degree_day``; needs a retention process) and the rain on a snowpack
+  entering it; see :ref:`snowpack liquid water retention <snow-water-retention>`.
+  Not in the original model.
 * ``lumped_runoff``: run the interception, the production store and the routing
   once for the whole subbasin (default ``False``: one per hydro unit). The hydro
   units then only carry the snow: each passes its rain and melt to the subbasin,
@@ -503,7 +570,39 @@ Specific options
   With CemaNeige on elevation bands (the hydro units), this is the GR-CemaNeige
   set-up of airGR (:cite:t:`Valery2014`); CemaNeige's ``Cn`` is then given per
   band (see :ref:`project files <project-files>`, *Parameters per hydro unit*).
-  With a single hydro unit it changes nothing.
+  With a single hydro unit it changes nothing. The glacier covers stay on the
+  hydro units.
+* ``glacier_infinite_storage`` (default ``True``): treat the glacier ice as an
+  infinite store (only relevant with a ``glacier`` cover). Set to ``False`` to
+  track the ice, e.g. for a :ref:`glacier evolution <project-files-actions>`.
+* ``glacier_module`` (default ``"gsm"``): glacier formulation; see
+  :ref:`glacier modules <glacier-modules>`.
+* ``snow_ice_transformation`` (default ``None``): continuous transformation of the
+  glacier snowpack into ice, ``transform:snow_ice_constant`` or
+  ``transform:snow_ice_swat`` (see :ref:`snow-to-ice transformation
+  <project-files-snow-to-ice>`).
+
+
+Land covers
+^^^^^^^^^^^
+
+Besides its soil cover (``open``, which runs the production store and the
+routing), GR4J takes ``glacier`` covers, not in the original model. They follow
+the :ref:`GSM glacier module <glacier-modules>`, as in Socont: the glacier rain +
+snowmelt and ice melt drain through two linear reservoirs (``k_snow``,
+``k_ice``) straight to the outlet, bypassing the GR stores, which keep their
+equations for the ice-free area. A glacier needs a ``snow_melt_process``: the ice
+melts with it, only when snow-free, and by degree-day with CemaNeige (whose cold
+content and snow cover terms describe a snowpack, not ice), adding ``a_ice``
+(with the constraint ``a_snow < a_ice``) and ``melt_t_ice``.
+
+.. code-block:: python
+
+   model = hb.models.GR4J(
+       land_cover_types=['open', 'glacier'],
+       land_cover_names=['open', 'glacier'],
+       snow_melt_process='melt:degree_day',
+   )
 
 
 Parameters
@@ -550,14 +649,14 @@ and ``Tmelt`` are added.
 Usage examples
 ^^^^^^^^^^^^^^^
 
-Minimal run without snow:
+Minimal run without snow (CemaNeige is on by default):
 
 .. code-block:: python
 
   import hydrobricks as hb
   import hydrobricks.models as models
 
-  gr4j = models.GR4J()
+  gr4j = models.GR4J(snow_melt_process=None)
 
   parameters = gr4j.generate_parameters()
   parameters.set_values({'X1': 350, 'X2': 0, 'X3': 90, 'X4': 1.7})
@@ -618,7 +717,9 @@ Specific options
 ^^^^^^^^^^^^^^^^^
 
 Identical to :ref:`GR4J <gr4j>` (``discrete``, ``snow_melt_process``,
-``snow_redistribution``, ``lumped_runoff``).
+``snow_redistribution``, ``lumped_runoff``, and the glacier options
+``glacier_infinite_storage``, ``glacier_module`` and ``snow_ice_transformation``).
+GR6J takes ``glacier`` covers as GR4J does.
 
 
 Parameters
@@ -656,7 +757,7 @@ GR6J is used exactly like :ref:`GR4J <gr4j>`, with two extra parameters:
   import hydrobricks as hb
   import hydrobricks.models as models
 
-  gr6j = models.GR6J()
+  gr6j = models.GR6J(snow_melt_process=None)  # as for GR4J: no snow
 
   parameters = gr6j.generate_parameters()
   parameters.set_values({'X1': 350, 'X2': 0, 'X3': 90, 'X4': 1.7, 'X5': 0, 'X6': 4})
@@ -725,8 +826,9 @@ Specific options
 ^^^^^^^^^^^^^^^^^
 
 * ``snow_melt_process``: melt model to use; see :ref:`melt models <melt-models>`.
-  Default: ``"melt:degree_day"``. Must be ``"melt:degree_day"`` when snow
-  refreezing is enabled.
+  Default: ``"melt:degree_day"``. With the ``refreeze:degree_day`` refreezing (the
+  default), it must be a degree-day melt: ``"melt:degree_day"`` or
+  ``"melt:degree_day_seasonal"``.
 * ``share_soil`` (default ``False``): share a single soil moisture store across all
   land covers instead of one store per cover (see
   :ref:`HBV land covers <hbv-land-covers>`).
@@ -737,6 +839,10 @@ Specific options
   infinite store (only relevant with a ``glacier`` cover).
 * ``glacier_module`` (default ``"gsm"``): glacier formulation; see
   :ref:`glacier modules <glacier-modules>` (only relevant with a ``glacier`` cover).
+* ``snow_ice_transformation`` (default ``None``): continuous transformation of the
+  glacier snowpack into ice, ``transform:snow_ice_constant`` or
+  ``transform:snow_ice_swat`` (see :ref:`snow-to-ice transformation
+  <project-files-snow-to-ice>`; only relevant with a ``glacier`` cover).
 * ``snow_water_retention_process``: outflow process of the snowpack liquid
   water storage. Default: ``"outflow:snow_holding"`` (the HBV holding capacity
   CWH). ``None`` disables the liquid water retention (melt water then leaves
@@ -1117,6 +1223,10 @@ Specific options
   :ref:`glacier modules <glacier-modules>`.
 * ``firn_to_groundwater`` (default ``True``): route the firn melt reservoir into the
   groundwater store SLZ1 instead of the outlet.
+* ``snow_ice_transformation`` (default ``None``): continuous transformation of the
+  glacier snowpack into ice, ``transform:snow_ice_constant`` or
+  ``transform:snow_ice_swat`` (see :ref:`snow-to-ice transformation
+  <project-files-snow-to-ice>`; only relevant with a ``glacier`` cover).
 
 
 Parameters

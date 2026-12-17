@@ -197,6 +197,31 @@ captures that effect without explicitly computing radiation. It requires the
 catchment to be discretized by elevation and aspect. Use this model when aspect
 strongly differentiates melt rates across the catchment.
 
+The factor is selected from the ``aspect_class`` property of each hydro unit
+(case-insensitive), which covers every class produced by the
+:ref:`discretization <preprocessing>` (4 or 8 aspect classes, plus ``FLAT``):
+
+.. list-table::
+   :header-rows: 1
+   :widths: 35 65
+
+   * - ``aspect_class``
+     - Degree-day factor used
+   * - ``N`` (or ``north``)
+     - ``degree_day_factor_n``
+   * - ``S`` (or ``south``)
+     - ``degree_day_factor_s``
+   * - ``E``, ``W`` (or ``east``, ``west``)
+     - ``degree_day_factor_ew``
+   * - ``FLAT``
+     - ``degree_day_factor_ew`` (flat terrain has no preferential exposure)
+   * - ``NE``, ``NW``
+     - Mean of ``degree_day_factor_n`` and ``degree_day_factor_ew``
+   * - ``SE``, ``SW``
+     - Mean of ``degree_day_factor_s`` and ``degree_day_factor_ew``
+
+Any other value raises an error at model setup.
+
 Parameters:
 
 * ``degree_day_factor_n`` *(mm d⁻¹ °C⁻¹, no default, [1, 20])*
@@ -582,7 +607,10 @@ scaling, see :ref:`glacier-related options <glacier_options>`), which derive
 glacier area from tracked ice volume: snow left unconverted at the end of the
 accumulation season would otherwise understate the ice thickness. Selected
 via the ``snow_ice_transformation`` model option, with the process key as its
-value (``None`` disables the transformation, the default).
+value (``None`` disables the transformation, the default). The option is
+available in every model with a ``glacier`` cover (Socont, HBV-96, GR4J, GR6J,
+PREVAH-UniBE and custom structures), and in project and study files (see
+:ref:`snow-to-ice transformation <project-files-snow-to-ice>`).
 
 .. note::
 
@@ -760,15 +788,17 @@ of snow at high elevations ("snow towers"). The optional
 ``snow_redistribution`` model option adds a lateral process that moves excess
 snow water equivalent (SWE) downslope, from each hydro unit to its
 lower-elevation neighbours, following a connectivity graph (see
-:ref:`Catchment connectivity <catchment-connectivity>`). Both methods redistribute
-only *excess* snow above a holding capacity, and cap the amount transported per
-time step to 1000 mm SWE to avoid unrealistic single-step transfers; the
-target's own accumulation is separately capped by ``max_snow_depth``.
+:ref:`Catchment connectivity <catchment-connectivity>`). SnowSlide and the Frey &
+Holzmann methods redistribute only *excess* snow above a holding capacity, and cap
+the amount transported per time step to 1000 mm SWE to avoid unrealistic
+single-step transfers; the target's own accumulation is separately capped by
+``max_snow_depth``.
 
 Valid values for ``snow_redistribution``: ``"transport:snow_slide"``,
 ``"transport:snow_redistribution_frey"``,
-``"transport:snow_redistribution_frey_dynamic"`` (default: ``None``, i.e. no
-redistribution).
+``"transport:snow_redistribution_frey_dynamic"``, ``"transport:snow_wflow"``
+(default: ``None``, i.e. no redistribution). The wflow transport has no holding
+capacity: it moves a fraction of all the snow.
 
 .. code-block:: python
 
@@ -946,7 +976,59 @@ Parameters: ``snow_redist_frey_dyn_c``, ``snow_redist_frey_dyn_holding_capacity`
   - Shift of the temperature-to-fresh-density sigmoid.
   - Full name: ``<snowpack>:t_scale``.
 
-Both methods require a slope property on the hydro units and a connectivity
+wflow gravitational transport (``transport:snow_wflow``)
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The gravitational snow transport of wflow_sbm (``lateral_snow_transport!`` in
+`Wflow.jl <https://github.com/Deltares/Wflow.jl>`_,
+``Wflow/src/routing/surface/surface_process.jl``). At each time step, a hydro unit
+with slope :math:`\beta` sends the fraction
+
+.. math::
+
+   f = \min\!\left(f_{\max},\; \frac{\tan \beta}{\tan \beta_{\mathrm{ref}}}\right)
+   \min\!\left(1,\; \frac{SWE}{SWE_{\mathrm{ref}}}\right)
+
+of its snow to its downslope neighbours. Steep, snow-rich units thus lose snow,
+with no holding capacity and no snow density. With wflow's constants
+(:math:`f_{\max} = 0.5`, :math:`\tan \beta_{\mathrm{ref}} = \tan 80° = 5.67`,
+:math:`SWE_{\mathrm{ref}} = 10` m), a 30° unit with 500 mm of SWE sends 0.5 % of
+its snow per day.
+
+One difference from wflow: the snow is shared among the downslope hydro units
+of the connectivity graph (by the connection weights) instead of going to the
+single downstream cell of the drainage network. As in wflow, the liquid water
+held in the snowpack moves with the snow (see below).
+
+* ``snow_wflow_max_fraction`` *(optional, dimensionless, default: 0.5, [0, 1])*
+
+  - Maximum fraction of the snow moved per time step, :math:`f_{\max}`.
+  - Full name: ``<snowpack>:max_fraction``.
+
+* ``snow_wflow_reference_slope`` *(optional, °, default: 80, [30, 89])*
+
+  - Slope :math:`\beta_{\mathrm{ref}}` at which the slope term reaches 1.
+  - Full name: ``<snowpack>:reference_slope``.
+
+* ``snow_wflow_reference_swe`` *(optional, mm, default: 10000, [100, 20000])*
+
+  - SWE :math:`SWE_{\mathrm{ref}}` at which the snow term reaches 1.
+  - Full name: ``<snowpack>:reference_swe``.
+
+Liquid water held in the snowpack
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+With a :ref:`snowpack liquid water retention <snow-water-retention>` process,
+the snowpack also holds liquid water. The ``snow_redistribution_liquid_water``
+option moves it with the redistributed snow: each target receives the same
+fraction of the liquid water as of the snow, into the liquid water of its
+snowpack. Unset (``None``), it follows the method: on for
+``transport:snow_wflow`` (wflow moves the liquid water), off for SnowSlide and
+the Frey & Holzmann methods (which move snow only); ``True`` or ``False`` sets it
+for any method. Without a retention process there is no liquid water to move,
+and setting the option to ``True`` raises an error.
+
+All methods require a slope property on the hydro units and a connectivity
 CSV file describing the downslope pathways between hydro units:
 
 .. code-block:: python
@@ -1645,6 +1727,19 @@ The following outflow mechanisms are used by storage bricks across all models.
    area storages, the linear quick-flow option, and the HBV-96 lower zone
    (``k_lz``).
 
+**Power-law outflow** (``outflow:power_law``)
+   A non-linear reservoir whose outflow rate grows with its filling ratio:
+
+   .. math::
+
+      Q(t) = k \cdot S(t) \left(\frac{S(t)}{S_{\max}}\right)^{n-1}
+
+   where :math:`S_{\max}` is the store capacity. With :math:`n = 1` it reduces to
+   ``outflow:linear``; with :math:`n > 1` the store drains ever more slowly as it
+   dries, so the recessions lengthen. Parameters: ``response_factor`` [d\ :sup:`-1`],
+   range [0.0001, 1], and ``outflow_exponent`` [−], default 1, range [1, 6]. Used
+   by the :ref:`GSM-Socont <gsm-socont>` option ``slow_outflow``.
+
 **Non-linear outflow** (``runoff:hbv``)
    The :ref:`HBV-96 <hbv96>` upper zone outflow (:cite:t:`Lindstrom1997`).
    Outflow increases non-linearly with the current storage:
@@ -1879,7 +1974,14 @@ triangular distribution
 evaluated at the time-step boundaries: :math:`u_j = C(j) - C(j-1)`. Each
 inflow is thus spread over :math:`\lceil MAXBAS \rceil` days with a symmetric,
 triangular weighting. With :math:`MAXBAS = 1` the inflow passes through within
-the time step.
+the time step. :ref:`GSM-Socont <gsm-socont>` can route each hydro unit's outflow
+through it (option ``routing``).
+
+The routed discharge is the exact convolution of the inflow with these weights
+with the explicit Euler, the exponential Euler (the default) and the analytic
+:ref:`solvers <solvers>`, on one or several hydro units. With Heun and RK4 it is
+not (as for ``routing:delay``): their stages read the inflow at predicted states,
+which the schedule then books as the inflow received.
 
 Parameters:
 

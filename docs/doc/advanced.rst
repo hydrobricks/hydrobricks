@@ -373,6 +373,12 @@ to avoid underestimating ice thickness.
 * ``update_day`` — day of the month when the conversion is applied; default ``30``.
 * ``land_cover`` — name of the glacier land cover to update; default ``'glacier'``.
 
+.. note::
+
+   The transformed snow stays on the glacier: when calibrating on
+   :ref:`glacier mass balance <glacier_mass_balance_calibration>`, the simulated balance adds the
+   transferred amount back, so the conversion is not counted as a loss.
+
 
 .. _snow-redistribution:
 
@@ -392,7 +398,7 @@ Snow redistribution
 
 Without redistribution, elevation-band models can accumulate unrealistic amounts of snow
 at high elevations — so-called "snow towers". Hydrobricks addresses this by moving snow
-downslope across hydro units. Two redistribution methods are available, selected through
+downslope across hydro units. Four redistribution methods are available, selected through
 the ``snow_redistribution`` option:
 
 * ``'transport:snow_slide'`` — the SnowSlide algorithm (:cite:t:`Bernhardt2010`). Snow
@@ -408,6 +414,9 @@ the ``snow_redistribution`` option:
   with the snow density evolving over time: fresh snow density is derived from air
   temperature and the snowpack settles toward a maximum density. Drier (fresher) snow is
   then more mobile.
+* ``'transport:snow_wflow'`` — the gravitational snow transport of wflow_sbm: a fraction
+  of the snow that grows with the slope and the snow amount moves downslope every time
+  step, with no holding capacity.
 
 Enable snow redistribution at model creation:
 

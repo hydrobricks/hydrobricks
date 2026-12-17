@@ -178,6 +178,42 @@ with units. A minimal example:
    11, 1340, 3496875
    12, 1390, 2361250
 
+.. _hydro-unit-properties:
+
+Units of the hydro unit properties
+**********************************
+
+The known properties are stored in a standard unit, and values given in another
+unit are converted when they are loaded:
+
+* ``area``: m² (e.g. km² in the file is converted)
+* ``elevation``, ``elevation_min``, ``elevation_max``, ``elevation_mean``: m
+* ``slope``, ``slope_min``, ``slope_max``, ``aspect``, ``latitude``, ``longitude``:
+  degrees
+* the land cover fractions (``fraction-<cover>``): fraction
+
+A unit that cannot be converted to the standard one (e.g. an area in mm) is
+rejected. Any other property keeps the unit it is given in, which the model
+converts when a process reads it.
+
+The properties are read with ``get()`` and their unit with ``get_unit()``, and
+added (or replaced) with ``add_property()``, which takes the unit:
+
+.. code-block:: python
+
+   hydro_units.get('elevation')             # one value per hydro unit, in m
+   hydro_units.get_unit('area')             # -> 'm2'
+   hydro_units.add_property('fc', field_capacities, 'mm')
+
+``hydro_units.hydro_units`` gives a copy of the whole table, one column per
+property, and ``to_dataframe(with_units=True)`` the same table with the
+(property, unit) columns of the CSV files. Editing these copies does not change
+the hydro units.
+
+Hydro units can also be built from a DataFrame, with the units given apart:
+``hb.HydroUnits(data=df, units={'area': 'km2', 'fc': 'mm'})``. A known property
+without a unit is taken to be in its standard unit.
+
 By default, each hydro unit has a single ``open`` land cover. Catchments
 with glaciers or other distinct surface types require multiple land covers.
 Each land cover has a type (which determines its physical behaviour) and a
@@ -265,7 +301,7 @@ subbasin each unit drains to; it is picked up from the CSV file when present
 
 .. code-block:: python
 
-   hydro_units.add_property(("subbasin", "-"), subbasin_ids)
+   hydro_units.add_property("subbasin", subbasin_ids, "-")
 
 The network itself is a table with one row per subbasin, given as a DataFrame or
 a CSV path:
@@ -624,6 +660,12 @@ This same ``transform`` argument is accepted by :func:`hb.evaluate
 <hydrobricks.periods.evaluate_periods>`, and :class:`trainer.SpotpySetup
 <hydrobricks.trainer.SpotpySetup>` for calibration — see the
 :ref:`calibration page <calibration>`.
+
+For calibration, the transform can also be a **list**: the objective is then the
+mean of the metric over the transforms, e.g. ``['none', 'power(0.2)']`` for the
+high and the low flows together (:cite:t:`Garcia2017`). A transform listed twice
+weighs twice. In project files, this is ``calibration.transform: [none,
+"power(0.2)"]``.
 
 
 Outputs

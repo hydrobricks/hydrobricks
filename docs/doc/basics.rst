@@ -459,6 +459,8 @@ To export all internal fluxes and states to a NetCDF file for further analysis:
 
    socont.dump_outputs('/output/dir/')
 
+See :ref:`exploring-results` for reading this file back.
+
 
 .. _computation-time-step:
 
@@ -774,45 +776,49 @@ To inspect the available labels:
    results = hb.Results('path/to/netcdf_results_file')
    print(results.results.attrs)
 
-Example output for GSM-Socont with two glacier types:
+Example output for GSM-Socont (``soil_storage_nb=2``,
+``surface_runoff='linear_storage'``) with two glacier types, with the basis of each
+distributed label from ``labels_distributed_basis`` shown alongside:
 
 .. code-block:: text
 
    labels_aggregated =
-      "glacier_area_rain_snowmelt_storage:content",
+      "outlet",
+      "glacier_area_rain_snowmelt_storage:water_content",
       "glacier_area_rain_snowmelt_storage:outflow:output",
-      "glacier_area_icemelt_storage:content",
-      "glacier_area_icemelt_storage:outflow:output",
-      "outlet";
+      "glacier_area_icemelt_storage:water_content",
+      "glacier_area_icemelt_storage:outflow:output";
 
    labels_distributed =
-      "open:content",
-      "open:infiltration:output",
-      "open:runoff:output",
-      "glacier_ice:content",
-      "glacier_ice:outflow_rain_snowmelt:output",
-      "glacier_ice:melt:output",
-      "glacier_debris:content",
-      "glacier_debris:outflow_rain_snowmelt:output",
-      "glacier_debris:melt:output",
-      "open_snowpack:content",
-      "open_snowpack:snow",
-      "open_snowpack:melt:output",
-      "glacier_ice_snowpack:content",
-      "glacier_ice_snowpack:snow",
-      "glacier_ice_snowpack:melt:output",
-      "glacier_debris_snowpack:content",
-      "glacier_debris_snowpack:snow",
-      "glacier_debris_snowpack:melt:output",
-      "slow_reservoir:content",
-      "slow_reservoir:et:output",
-      "slow_reservoir:outflow:output",
-      "slow_reservoir:percolation:output",
-      "slow_reservoir:overflow:output",
-      "slow_reservoir_2:content",
-      "slow_reservoir_2:outflow:output",
-      "surface_runoff:content",
-      "surface_runoff:outflow:output";
+      "open:water_content",                           land_cover
+      "open:infiltration:output",                     hydro_unit
+      "open:runoff:output",                           hydro_unit
+      "open_snowpack:water_content",                  land_cover
+      "open_snowpack:snow_content",                   land_cover
+      "open_snowpack:melt:output",                    land_cover
+      "slow_reservoir:water_content",                 hydro_unit
+      "slow_reservoir:et:output",                     hydro_unit
+      "slow_reservoir:outflow:output",                subbasin
+      "slow_reservoir:overflow:output",               subbasin
+      "slow_reservoir:percolation:output",            hydro_unit
+      "slow_reservoir_2:water_content",               hydro_unit
+      "slow_reservoir_2:outflow:output",              subbasin
+      "surface_runoff:water_content",                 hydro_unit
+      "surface_runoff:runoff:output",                 subbasin
+      "glacier_ice:water_content",                    land_cover
+      "glacier_ice:ice_content",                      land_cover
+      "glacier_ice:outflow_rain_snowmelt:output",     subbasin
+      "glacier_ice:melt:output",                      subbasin
+      "glacier_debris:water_content",                 land_cover
+      "glacier_debris:ice_content",                   land_cover
+      "glacier_debris:outflow_rain_snowmelt:output",  subbasin
+      "glacier_debris:melt:output",                   subbasin
+      "glacier_ice_snowpack:water_content",           land_cover
+      "glacier_ice_snowpack:snow_content",            land_cover
+      "glacier_ice_snowpack:melt:output",             land_cover
+      "glacier_debris_snowpack:water_content",        land_cover
+      "glacier_debris_snowpack:snow_content",         land_cover
+      "glacier_debris_snowpack:melt:output";          land_cover
 
    labels_land_covers =
       "open",
@@ -898,6 +904,88 @@ with ``record_all=True`` (or ``fractions=True`` in a
 over a land cover are NaN where that land cover is absent from the unit. Without the
 ``basis`` argument, the values are returned as recorded. Files written before the
 basis was recorded cannot be converted.
+
+.. _exploring-results:
+
+Exploring the results
+^^^^^^^^^^^^^^^^^^^^^
+
+The :class:`Results <hydrobricks.results.Results>` class reads the NetCDF file
+(it needs ``xarray``) and returns plain numpy arrays. The steps below follow
+`examples/basics/plot_results_socont.py
+<https://github.com/hydrobricks/hydrobricks/blob/main/examples/basics/plot_results_socont.py>`_,
+which runs Socont on the Sitter catchment with ``record_all=True``.
+
+Dump the outputs after the run and open the file:
+
+.. code-block:: python
+
+   path = model.dump_outputs('/output/dir/')   # returns '/output/dir/results.nc'
+   results = hb.Results(path)
+
+   results.list_hydro_units_components()   # distributed labels
+   results.list_subbasin_components()      # lumped labels
+
+The time axis is decoded to dates, so periods are selected with ``'YYYY-MM-DD'``
+strings. Lumped series are 1D (time), distributed ones 2D (hydro units x time):
+
+.. code-block:: python
+
+   q = results.get_discharge()                        # outlet, m3/s
+   q_mm = results.get_discharge(units='mm')           # mm per time step
+   swe = results.get_hydro_units_values('open_snowpack:snow_content',
+                                        '2020-01-01', '2020-12-31')
+   swe.shape                                          # (n_units, n_days)
+
+   # A single date gives one value per hydro unit
+   swe_day = results.get_hydro_units_values('open_snowpack:snow_content',
+                                            '2020-02-15')
+
+A component name can be shortened to a unique suffix of its label (e.g.
+``'slow_reservoir_2:water_content'``).
+
+Catchment-scale series are obtained with the area-weighted helpers, and plotted
+against the time axis of the file:
+
+.. code-block:: python
+
+   import matplotlib.pyplot as plt
+
+   start, end = '2019-10-01', '2020-09-30'
+   time = results.get_time_array(start, end)
+
+   mean_swe = results.get_mean_swe(start, end)            # all land covers
+   open_swe = results.get_mean_hydro_units_values(        # one land cover
+       'open', 'open_snowpack:snow_content', start, end)
+
+   fig, ax = plt.subplots()
+   ax.plot(time, mean_swe, label='Catchment')
+   ax.plot(time, open_swe, label='Open land cover')
+   ax.set_ylabel('SWE [mm]')
+   ax.legend()
+   plt.show()
+
+The distributed values are mapped with the raster of hydro unit IDs produced
+during the :doc:`preprocessing <preprocessing>` (``unit_ids.tif``), optionally
+over a hillshade of the DEM, as a single map or as an animation saved to a
+folder:
+
+.. code-block:: python
+
+   hb.Plotter.plot_map_hydro_unit_value(
+       results, 'unit_ids.tif', 'open_snowpack:snow_content', '2020-02-15',
+       dem_path='dem.tif', max_val=300)
+
+   hb.Plotter.create_animated_map_hydro_unit_value(
+       results, 'unit_ids.tif', 'open_snowpack:snow_content',
+       '2020-01-01', '2020-03-31', save_path='/output/dir/', dem_path='dem.tif',
+       max_val=300)
+
+For anything not covered by the helpers, the underlying ``xarray.Dataset`` is
+available as ``results.results``; the label lists described above give the index
+of each component along ``distributed_values`` or ``aggregated_values``. Call
+``results.close()`` (or use ``with hb.Results(...) as results:``) to release the
+file before overwriting it.
 
 
 .. _others:

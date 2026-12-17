@@ -1008,12 +1008,22 @@ The method returns a ``DataFrame`` with the normalized thinning profile (columns
 ``dh`` and ``normalized_elevation``) that is passed directly to
 ``compute_lookup_table()`` via the ``observed_dh`` argument.
 
-The lookup table can be inspected via ``glacier_df`` and saved for reuse:
+The glacier profile (``glacier_df``) and the lookup table can be inspected and saved
+for reuse:
 
 .. code-block:: python
 
-   glacier_df.to_csv('path/to/glacier_profile.csv', index=False)
+   hb.preprocessing.save_glacier_table(glacier_df, 'path/to/glacier_profile.csv')
    glacier_evolution.save_as_csv('path/to/output/dir/')
+
+The glacier tables have plain column names (``elevation``, ``glacier_area``,
+``glacier_thickness``, ``hydro_unit_id``, and for the thickness change ``dh`` and
+``normalized_elevation``), with the values in the units of
+``hb.preprocessing.GLACIER_TABLE_UNITS`` (m, m², m). ``save_glacier_table()`` writes a
+second header row with these units. When a profile file is passed to
+``compute_lookup_table(glacier_profile_csv=...)``, the units row is optional: with it,
+the values are converted to the standard units (e.g. an area in km²); without it, they
+must already be in them.
 
 ``save_as_csv()`` writes two files to the specified directory:
 

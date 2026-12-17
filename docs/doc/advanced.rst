@@ -437,4 +437,4 @@ describing the downslope pathways between hydro units (see
 
 Resources:
 
-* `Working example implementation <https://github.com/hydrobricks/hydrobricks/blob/main/python/examples/basics/snow_redistribution.py>`_
+* `Working example implementation <https://github.com/hydrobricks/hydrobricks/blob/main/examples/basics/snow_redistribution.py>`_

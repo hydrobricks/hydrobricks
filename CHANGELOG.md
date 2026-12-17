@@ -165,7 +165,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Multi-subbasin routing (see `docs/design/multi_sub_basin_routing.md`):
+- Multi-subbasin routing (see `design/multi_sub_basin_routing.md`):
   - A river network of subbasins, set with `HydroUnits.set_subbasins()` or the `subbasins` section of a project file, and run upstream first.
   - Channel routing along the reaches (`channel_routing` option): `lag`, `muskingum` and `muskingum_cunge`, with an optional discharge-dependent celerity, and `route_local_runoff`.
   - Subbasin delineation (`Catchment.delineate_subbasins()`) from gauge locations or from polygons, with the reach lengths measured along a river network when one is given. The subbasins must come before the hydro units, which are then created within them.

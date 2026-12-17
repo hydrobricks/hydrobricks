@@ -21,11 +21,8 @@ import tomllib
 
 sys.path.insert(0, os.path.abspath(r'.'))
 BASE_PATH = os.path.abspath(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(BASE_PATH, "_deps", "hydrobricks", "python", "src"))
-sys.path.insert(0, os.path.join(BASE_PATH, "_deps", "hydrobricks", "python", "src", "hydrobricks"))
-sys.path.insert(0, os.path.join(BASE_PATH, "_deps", "hydrobricks", "python", "src", "preprocessing"))
-sys.path.insert(0, os.path.join(BASE_PATH, "_deps", "hydrobricks", "core", "src"))
-sys.path.insert(0, os.path.join(BASE_PATH, "_deps", "hydrobricks", "core", "bindings"))
+REPO_ROOT = os.path.dirname(BASE_PATH)  # docs/ lives in the hydrobricks repository
+sys.path.insert(0, os.path.join(REPO_ROOT, "python", "src"))
 
 # -- Project information -----------------------------------------------------
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#project-information
@@ -33,7 +30,7 @@ sys.path.insert(0, os.path.join(BASE_PATH, "_deps", "hydrobricks", "core", "bind
 project = 'hydrobricks'
 copyright = '2022, the hydrobricks authors'
 author = 'Pascal Horton, Anne-Laure Argentin, Jan Schwanbeck'
-with open(os.path.join(BASE_PATH, "_deps", "hydrobricks", "pyproject.toml"), "rb") as f:
+with open(os.path.join(REPO_ROOT, "pyproject.toml"), "rb") as f:
     release = tomllib.load(f)["project"]["version"]
 
 # -- General configuration ---------------------------------------------------

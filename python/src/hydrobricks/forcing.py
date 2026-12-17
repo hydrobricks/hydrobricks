@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import contextlib
+import importlib
 import logging
+import sys
+import threading
+from collections.abc import Iterator
 from enum import StrEnum, auto
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -22,6 +27,52 @@ from hydrobricks.parameters import ParameterSet
 from hydrobricks.time_series import TimeSeries1D, TimeSeries2D
 
 logger = logging.getLogger(__name__)
+
+_PYET_PATCH_LOCK = threading.Lock()
+_pyet_patch_users = 0
+_pyet_patched: list[tuple[Any, Any]] = []
+
+
+def _day_of_year(tindex: pd.DatetimeIndex) -> pd.Series:
+    """Day of the year of each date, as pyet.meteo_utils.day_of_year returns it."""
+    return pd.Series(np.asarray(tindex.dayofyear), tindex, dtype=int)
+
+
+@contextlib.contextmanager
+def _fast_pyet_day_of_year() -> Iterator[None]:
+    """
+    Use a fast day of the year in pyet for the duration of the block.
+
+    pyet (1.4) computes the day of the year by formatting every date as a string and
+    parsing it back, which takes most of the time of a PET computation on a long
+    series and is repeated for every hydro unit. The replacement returns the same
+    integers from the date index directly. The original is restored when the last
+    concurrent user leaves the block.
+    """
+    global _pyet_patch_users
+    with _PYET_PATCH_LOCK:
+        if _pyet_patch_users == 0:
+            # pyet is imported lazily: load it so that its modules can be patched.
+            importlib.import_module("pyet")
+            for name, module in list(sys.modules.items()):
+                if name != "pyet" and not name.startswith("pyet."):
+                    continue
+                original = getattr(module, "day_of_year", None)
+                if original is None or original is _day_of_year:
+                    continue
+                _pyet_patched.append((module, original))
+                module.day_of_year = _day_of_year
+        _pyet_patch_users += 1
+    try:
+        yield
+    finally:
+        with _PYET_PATCH_LOCK:
+            _pyet_patch_users -= 1
+            if _pyet_patch_users == 0:
+                for module, original in _pyet_patched:
+                    module.day_of_year = original
+                _pyet_patched.clear()
+
 
 # Maps canonical PET method names (and their short aliases) to pyet function names.
 _PET_METHOD_MAP: dict[str, str] = {
@@ -1378,98 +1429,55 @@ class Forcing:
                     reason="Invalid length",
                 )
 
-        # Apply methods
-        for i_unit, (_, unit) in enumerate(hydro_units.iterrows()):
+        # Apply the method to all the units at once: one column per hydro unit. The
+        # expressions keep the order of the operations of a per-unit computation, so
+        # the values are the same as unit by unit.
+        elevations = hydro_units["elevation"].to_numpy(dtype=float)
 
-            elevation = unit["elevation"]
+        if method == "constant":
+            unit_values[:] = data_raw[:, None]
 
-            if method == "constant":
-                unit_values[:, i_unit] = data_raw
-
-            elif method == "additive_elevation_gradient":
-                if ref_elevation is None:
-                    raise ConfigurationError(
-                        "Reference elevation not provided.",
-                        item_name="ref_elevation",
-                        reason="Missing required parameter",
-                    )
-                if (
-                    isinstance(gradient, float)
-                    or isinstance(gradient, list)
-                    and len(gradient) == 1
-                ):
-                    unit_values[:, i_unit] = (
-                        data_raw + gradient * (elevation - ref_elevation) / 100
-                    )
-                elif isinstance(gradient, list) and len(gradient) == 12:
-                    for m in range(12):
-                        month = self.data1D.time.dt.month == m + 1
-                        month = month.to_numpy()
-                        unit_values[month, i_unit] = (
-                            data_raw[month]
-                            + gradient[m] * (elevation - ref_elevation) / 100
-                        )
-                else:
-                    raise ConfigurationError(
-                        f"Wrong gradient format: {gradient}",
-                        item_name="gradient",
-                        item_value=gradient,
-                        reason="Invalid format",
-                    )
-
-            elif method == "multiplicative_elevation_gradient":
-                if ref_elevation is None:
-                    raise ConfigurationError(
-                        "Reference elevation not provided.",
-                        item_name="ref_elevation",
-                        reason="Missing required parameter",
-                    )
-                if (
-                    isinstance(gradient, float)
-                    or isinstance(gradient, list)
-                    and len(gradient) == 1
-                ):
-                    unit_values[:, i_unit] = data_raw * (
-                        1 + gradient * (elevation - ref_elevation) / 100
-                    )
-                elif isinstance(gradient, list) and len(gradient) == 12:
-                    for m in range(12):
-                        month = self.data1D.time.dt.month == m + 1
-                        month = month.to_numpy()
-                        unit_values[month, i_unit] = data_raw[month] * (
-                            1 + gradient[m] * (elevation - ref_elevation) / 100
-                        )
-                else:
-                    raise ConfigurationError(
-                        f"Wrong gradient format: {gradient}",
-                        item_name="gradient",
-                        item_value=gradient,
-                        reason="Invalid format",
-                    )
-
-            elif method == "multiplicative_elevation_threshold_gradients":
-                gradient_2 = kwargs.get("gradient_2", None)
-                elevation_threshold = kwargs.get("elevation_threshold", None)
-                if elevation < elevation_threshold:
-                    unit_values[:, i_unit] = data_raw * (
-                        1 + gradient * (elevation - ref_elevation) / 100
-                    )
-                elif ref_elevation > elevation_threshold:
-                    unit_values[:, i_unit] = data_raw * (
-                        1 + gradient_2 * (elevation - ref_elevation) / 100
-                    )
-                else:
-                    precip_below = data_raw * (
-                        1 + gradient * (elevation_threshold - ref_elevation) / 100
-                    )
-                    unit_values[:, i_unit] = precip_below * (
-                        1 + gradient_2 * (elevation - elevation_threshold) / 100
-                    )
-
-            else:
-                raise ForcingError(
-                    f"Unknown method: {method}", variable=str(variable), method=method
+        elif method in (
+            "additive_elevation_gradient",
+            "multiplicative_elevation_gradient",
+        ):
+            if ref_elevation is None:
+                raise ConfigurationError(
+                    "Reference elevation not provided.",
+                    item_name="ref_elevation",
+                    reason="Missing required parameter",
                 )
+            step_gradient = self._gradient_per_time_step(gradient)
+            shift = step_gradient * (elevations - ref_elevation) / 100
+            if method == "additive_elevation_gradient":
+                unit_values[:] = data_raw[:, None] + shift
+            else:
+                unit_values[:] = data_raw[:, None] * (1 + shift)
+
+        elif method == "multiplicative_elevation_threshold_gradients":
+            gradient_2 = kwargs.get("gradient_2", None)
+            elevation_threshold = kwargs.get("elevation_threshold", None)
+            below = elevations < elevation_threshold
+            values_below = data_raw[:, None] * (
+                1 + gradient * (elevations - ref_elevation) / 100
+            )
+            if ref_elevation > elevation_threshold:
+                values_above = data_raw[:, None] * (
+                    1 + gradient_2 * (elevations - ref_elevation) / 100
+                )
+            else:
+                precip_below = data_raw * (
+                    1 + gradient * (elevation_threshold - ref_elevation) / 100
+                )
+                values_above = precip_below[:, None] * (
+                    1 + gradient_2 * (elevations - elevation_threshold) / 100
+                )
+            unit_values[:] = np.where(below, values_below, values_above)
+
+        else:
+            raise ForcingError(
+                f"Unknown method: {method}", variable=str(variable), method=method
+            )
 
         # Check outputs
         if not self._can_be_negative(variable):
@@ -1483,6 +1491,43 @@ class Forcing:
             self.data2D.data.append(unit_values)
             self.data2D.data_name.append(variable)
             self.data2D.time = self.data1D.time
+
+    def _gradient_per_time_step(
+        self, gradient: float | list[float] | None
+    ) -> float | np.ndarray:
+        """
+        The elevation gradient of each time step of the station data.
+
+        Parameters
+        ----------
+        gradient
+            A single gradient (a float or a list of one), or 12 monthly gradients
+            (January first).
+
+        Returns
+        -------
+        float | np.ndarray
+            The single gradient, or an array of shape (n_time_steps, 1) holding the
+            gradient of the month of each time step (broadcast over the units).
+
+        Raises
+        ------
+        ConfigurationError
+            If the gradient has another format.
+        """
+        if isinstance(gradient, float):
+            return gradient
+        if isinstance(gradient, list) and len(gradient) == 1:
+            return gradient[0]
+        if isinstance(gradient, list) and len(gradient) == 12:
+            months = self.data1D.time.dt.month.to_numpy()
+            return np.asarray(gradient, dtype=float)[months - 1][:, None]
+        raise ConfigurationError(
+            f"Wrong gradient format: {gradient}",
+            item_name="gradient",
+            item_value=gradient,
+            reason="Invalid format",
+        )
 
     def _apply_spatialization_from_gridded_data(
         self, variable: str, method: str = "default", **kwargs: Any
@@ -1672,13 +1717,18 @@ class Forcing:
         # Loop over the hydro units to compute the PET (pyet xarray implementation is
         # not working as expected in multiplicative operations)
         pet = np.zeros((len(self.data2D.time), len(self.hydro_units)))
-        for i_unit, (_, unit) in enumerate(self.hydro_units.iterrows()):
-            if use_unit_elevation:
-                pyet_args["elevation"] = unit["elevation"]
-            if use_unit_latitude:
-                pyet_args["lat"] = unit["latitude"] * TO_RAD
-            pyet_args = self._set_pyet_variables_data(pyet_args, use, i_unit)
-            pet[:, i_unit] = self._compute_pet(method, pyet_args, daylight_offset)
+        if use_unit_elevation:
+            elevations = self.hydro_units["elevation"].to_numpy(dtype=float)
+        if use_unit_latitude:
+            latitudes = self.hydro_units["latitude"].to_numpy(dtype=float)
+        with _fast_pyet_day_of_year():
+            for i_unit in range(len(self.hydro_units)):
+                if use_unit_elevation:
+                    pyet_args["elevation"] = elevations[i_unit]
+                if use_unit_latitude:
+                    pyet_args["lat"] = latitudes[i_unit] * TO_RAD
+                pyet_args = self._set_pyet_variables_data(pyet_args, use, i_unit)
+                pet[:, i_unit] = self._compute_pet(method, pyet_args, daylight_offset)
 
         # The model cannot use a NaN PET: it would disable the storage constraints of
         # the bricks evaporating from it. Missing inputs must be filled beforehand.

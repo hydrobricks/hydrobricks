@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from enum import StrEnum, auto
 
 import pandas as pd
@@ -17,6 +18,7 @@ class Unit(StrEnum):
     M2 = auto()  # [m2]
     KM2 = auto()  # [km2]
     DEG = auto()  # [degree] for lat/lon
+    RAD = auto()  # [radian]
     YEAR = auto()  # [year]
     MONTH = auto()  # [month]
     DAY = auto()  # [day]
@@ -52,6 +54,10 @@ _UNIT_ALIASES: dict[str, Unit] = {
     "deg": Unit.DEG,
     "degree": Unit.DEG,
     "degrees": Unit.DEG,
+    "°": Unit.DEG,
+    "rad": Unit.RAD,
+    "radian": Unit.RAD,
+    "radians": Unit.RAD,
     "year": Unit.YEAR,
     "years": Unit.YEAR,
     "month": Unit.MONTH,
@@ -280,6 +286,12 @@ def convert_unit(
     elif unit_from == Unit.KM2:
         if unit_to == Unit.M2:
             return value * 1000000
+    elif unit_from == Unit.DEG:
+        if unit_to == Unit.RAD:
+            return value * (math.pi / 180)
+    elif unit_from == Unit.RAD:
+        if unit_to == Unit.DEG:
+            return value * (180 / math.pi)
     elif unit_from == Unit.DAY:
         if unit_to == Unit.H:
             return value * 24

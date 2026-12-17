@@ -357,6 +357,33 @@ def test_csv_values_are_converted_to_standard_units(tmp_path):
     np.testing.assert_allclose(hydro_units.get("elevation"), [1200, 1600])
 
 
+def test_angles_in_radians_are_converted_to_degrees():
+    hydro_units = hb.HydroUnits(
+        data=pd.DataFrame(
+            {
+                "area": [1.0, 1.0],
+                "elevation": [1000.0, 2000.0],
+                "slope": [np.pi / 6, 0.1],
+                "aspect": [np.pi, 0.0],
+            }
+        ),
+        units={"slope": "rad", "aspect": "radians"},
+    )
+    assert hydro_units.get_unit("slope") == "deg"
+    assert hydro_units.get_unit("aspect") == "deg"
+    np.testing.assert_allclose(hydro_units.get("slope"), [30.0, np.degrees(0.1)])
+    np.testing.assert_allclose(hydro_units.get("aspect"), [180.0, 0.0])
+
+
+def test_convert_unit_between_degrees_and_radians():
+    from hydrobricks._units import Unit, convert_unit, get_unit_enum
+
+    assert get_unit_enum("rad") == Unit.RAD
+    assert get_unit_enum("°") == Unit.DEG
+    assert convert_unit(180.0, "deg", "rad") == pytest.approx(np.pi)
+    assert convert_unit(np.pi / 2, "radian", "degrees") == pytest.approx(90.0)
+
+
 def test_csv_round_trip_keeps_the_units(tmp_path):
     hydro_units = hb.HydroUnits()
     hydro_units.load_from_csv(_hydro_units_csv(tmp_path, "m2", "m"))

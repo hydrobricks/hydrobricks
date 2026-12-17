@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Parameter scales: each parameter spec declares the space it is sampled and calibrated in (`ParamSpec.scale`: `linear`, `log` or `asinh`), by one rule: a positive range spanning two orders of magnitude or more is on a log scale. `ParameterSet.set_scale()` / `get_scale()`, and `calibration.scale` in project files (e.g. `{k_slow_1: linear}`) to override it.
 - `hydrobricks.Parameter`: the parameters of a `ParameterSet` as dataclass objects. `ParameterSet.get_parameter(name)` returns one by name or alias, iterating over a set yields them, and `ParameterSet.to_dataframe()` gives them as a table.
 - `HydroUnits.get(name)`, `get_unit(name)`, `get_units()`, `remove_property(name)` and `to_dataframe(with_units=...)`, and a `units` argument to build hydro units from a DataFrame with plain column names.
+- Radians as a unit (`rad`, `radian`, `radians`): slopes and aspects given in radians are converted to degrees when added to the hydro units.
 
 ### Changed
 
@@ -23,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `HydroUnits` stores its table with one column per property and the units apart, instead of (property, unit) columns. `hydro_units.hydro_units` is now a read-only copy with plain column names (use `get()`/`get_unit()`, or `to_dataframe(with_units=True)` for the former layout). The CSV files keep their two header rows.
 - `HydroUnits.add_property(name, values, unit)`: the name and the unit are given apart (the `(name, unit)` pair is deprecated), and an existing property is replaced instead of duplicated.
 - The known hydro unit properties are converted to a standard unit when they are added: area in m2, elevations in m, slope, aspect and coordinates in degrees. An elevation in km now works; a unit that cannot be converted to the standard one is rejected.
+- Faster forcing preparation, with identical values: the station data are spatialized for all hydro units at once (monthly gradients on 2000 units and 40 years: 50 s to 0.3 s), and the PET no longer spends most of its time in pyet's day-of-year computation, which formats every date as text (Hamon on the same units: 433 s to 15 s).
 
 ### Fixed
 

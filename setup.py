@@ -103,7 +103,9 @@ class CMakeBuild(build_ext):
 
         cmake_args = [
             f"-DCMAKE_LIBRARY_OUTPUT_DIRECTORY={ext_dir}",
-            f"-DPYTHON_EXECUTABLE={sys.executable}",
+            # The name FindPython reads (case-sensitive): with PYTHON_EXECUTABLE, it was
+            # ignored and CMake picked an interpreter by itself.
+            f"-DPython_EXECUTABLE:FILEPATH={Path(sys.executable).as_posix()}",
             f"-DCMAKE_BUILD_TYPE={cfg}",
             f"-DCMAKE_BINARY_DIR={build_temp}",
             f"-DCMAKE_INSTALL_PREFIX={ext_dir}",

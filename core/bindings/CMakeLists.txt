@@ -17,7 +17,6 @@ endif ()
 set(PYBIND11_NEWPYTHON ON)
 set(PYBIND11_FINDPYTHON ON)
 FetchContent_MakeAvailable(pybind11)
-add_subdirectory("${pybind11_SOURCE_DIR}" "${EXECUTABLE_OUTPUT_PATH}/pybind11")
 
 # List source files
 file(GLOB_RECURSE src_bind_h *.h)

@@ -151,3 +151,42 @@ TEST(PotentialRadiation, DoubleGridsGiveTheSameSums) {
 
     EXPECT_EQ(sumsFloat, sumsDouble);
 }
+
+TEST(PotentialRadiation, SumsDoNotDependOnTheNumberOfThreads) {
+    WallTerrain terrain;
+    terrain.aspectRad.assign(terrain.aspectRad.size(), static_cast<float>(30 * toRad));
+    terrain.sinSlope.assign(terrain.sinSlope.size(), static_cast<float>(std::sin(20 * toRad)));
+    terrain.cosSlope.assign(terrain.cosSlope.size(), static_cast<float>(std::cos(20 * toRad)));
+    vector<SunPosition> positions;
+    vector<int> dayOffsets = {0};
+    for (int day = 0; day < 7; ++day) {
+        for (int step = 0; step <= day; ++step) {
+            positions.push_back(WesternSun(40 + 5 * step, 50 + 5 * day, 900 + day));
+        }
+        dayOffsets.push_back(static_cast<int>(positions.size()));
+    }
+    const size_t nValues = 7 * WallTerrain::n * WallTerrain::n;
+    vector<double> oneThread(nValues);
+    vector<double> fourThreads(nValues);
+
+    ComputeDailySums(terrain.Grids(), positions, dayOffsets, oneThread.data(), true, 1);
+    ComputeDailySums(terrain.Grids(), positions, dayOffsets, fourThreads.data(), true, 4);
+
+    EXPECT_EQ(oneThread, fourThreads);
+}
+
+TEST(PotentialRadiation, InvalidInputsAreRejected) {
+    WallTerrain terrain;
+    vector<double> sums(WallTerrain::n * WallTerrain::n);
+    vector<SunPosition> positions = {WesternSun(60, 80, 1000)};
+
+    const vector<int> decreasing = {0, 1, 0};
+    EXPECT_THROW(ComputeDailySums(terrain.Grids(), positions, decreasing, sums.data(), false), InputError);
+    const vector<int> beyondPositions = {0, 2};
+    EXPECT_THROW(ComputeDailySums(terrain.Grids(), positions, beyondPositions, sums.data(), false), InputError);
+
+    positions[0].octant = 8;
+    const vector<int> dayOffsets = {0, 1};
+    EXPECT_THROW(ComputeDailySums(terrain.Grids(), positions, dayOffsets, sums.data(), true), InputError);
+    EXPECT_THROW(ComputeCastShadows(terrain.Grids(), positions[0], sums.data()), InputError);
+}

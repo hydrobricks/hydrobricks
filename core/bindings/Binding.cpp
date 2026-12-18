@@ -1,5 +1,4 @@
 #include <pybind11/eigen.h>
-#include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
@@ -10,12 +9,12 @@
 #include "ActionGlacierEvolutionDeltaH.h"
 #include "ActionGlacierSnowToIceTransformation.h"
 #include "ActionLandCoverChange.h"
+#include "BindPotentialRadiation.h"
 #include "ContentTypes.h"
 #include "Includes.h"
 #include "ModelHydro.h"
 #include "Parameter.h"
 #include "ParameterModifier.h"
-#include "PotentialRadiation.h"
 #include "SettingsBasin.h"
 #include "SettingsModel.h"
 #include "Subbasin.h"
@@ -161,127 +160,6 @@ py::list ExportStructure(SettingsModel& settings) {
     return structures;
 }
 
-// Potential radiation kernel (see PotentialRadiation.h): numpy arrays in, daily sums out. Grids that are all float32
-// (the usual case) are read as such, as the Python implementation does (it computes in float64 from the float32
-// values); others are converted to float64.
-
-template <typename T>
-using GridArray = py::array_t<T, py::array::c_style | py::array::forcecast>;
-using IntArray = py::array_t<int, py::array::c_style | py::array::forcecast>;
-using DoubleArray = py::array_t<double, py::array::c_style | py::array::forcecast>;
-
-bool AllFloat32(std::initializer_list<const py::array*> arrays) {
-    return std::ranges::all_of(arrays, [](const py::array* a) { return a->dtype().is(py::dtype::of<float>()); });
-}
-
-template <typename T>
-potential_radiation::TerrainGrids<T> MakeGrids(const std::vector<GridArray<T>>& grids, double pixelSize) {
-    const GridArray<T>& dem = grids[0];
-    if (dem.ndim() != 2) {
-        throw py::value_error("The DEM must be a 2D array.");
-    }
-    for (const auto& grid : grids) {
-        if (grid.ndim() != 2 || grid.shape(0) != dem.shape(0) || grid.shape(1) != dem.shape(1)) {
-            throw py::value_error("The terrain grids must have the shape of the DEM.");
-        }
-    }
-    const T* noGrid = nullptr;
-    return {grids[0].data(),
-            grids[1].data(),
-            grids.size() > 2 ? grids[2].data() : noGrid,
-            grids.size() > 3 ? grids[3].data() : noGrid,
-            grids.size() > 4 ? grids[4].data() : noGrid,
-            static_cast<int>(dem.shape(0)),
-            static_cast<int>(dem.shape(1)),
-            pixelSize};
-}
-
-template <typename T>
-py::tuple DailyPotentialRadiationSums(const std::vector<py::array>& arrays, double pixelSize,
-                                      const vector<potential_radiation::SunPosition>& sun, const IntArray& dayOffsets,
-                                      bool withCastShadows) {
-    std::vector<GridArray<T>> grids;
-    for (const auto& array : arrays) {
-        grids.push_back(GridArray<T>::ensure(array));
-    }
-    const auto terrain = MakeGrids<T>(grids, pixelSize);
-    const py::ssize_t nDays = dayOffsets.shape(0) - 1;
-    py::array_t<double> sums({nDays, static_cast<py::ssize_t>(terrain.nRows), static_cast<py::ssize_t>(terrain.nCols)});
-    double* out = sums.mutable_data();
-    double maxExcess;
-    {
-        // Pure C++ on buffers kept alive here: the GIL is released, so that Python threads can run several calls
-        // (blocks of days) in parallel.
-        py::gil_scoped_release release;
-        maxExcess = potential_radiation::ComputeDailySums<T>(
-            terrain, sun, std::span<const int>(dayOffsets.data(), static_cast<size_t>(nDays + 1)), out,
-            withCastShadows);
-    }
-    return py::make_tuple(sums, maxExcess);
-}
-
-py::tuple ComputeDailyPotentialRadiationSums(const py::array& dem, const py::array& maskedDem,
-                                             const py::array& cosSlope, const py::array& sinSlope,
-                                             const py::array& aspectRad, double pixelSize, const DoubleArray& positions,
-                                             const IntArray& dayOffsets, bool withCastShadows) {
-    if (positions.ndim() != 2 || positions.shape(1) != 7) {
-        throw py::value_error("The sun positions must be an array of 7 columns.");
-    }
-    if (dayOffsets.ndim() != 1 || dayOffsets.shape(0) < 1) {
-        throw py::value_error("The day offsets must be a 1D array.");
-    }
-    const py::ssize_t nPositions = positions.shape(0);
-    auto offsets = dayOffsets.unchecked<1>();
-    for (py::ssize_t d = 0; d < dayOffsets.shape(0); ++d) {
-        if (offsets(d) < 0 || offsets(d) > nPositions || (d > 0 && offsets(d) < offsets(d - 1))) {
-            throw py::value_error("The day offsets must increase within the sun positions.");
-        }
-    }
-
-    // Columns: cos zenith, sin zenith, azimuth [rad], radiation factor, tan zenith, ray angle, octant.
-    vector<potential_radiation::SunPosition> sun(static_cast<size_t>(nPositions));
-    auto pos = positions.unchecked<2>();
-    for (py::ssize_t j = 0; j < nPositions; ++j) {
-        const double octant = pos(j, 6);
-        if (!(octant >= 0 && octant <= 7) || !(pos(j, 5) > 0)) {
-            throw py::value_error("The octant must be within 0 and 7, and the ray angle positive.");
-        }
-        sun[j] = {pos(j, 0), pos(j, 1), pos(j, 2), pos(j, 3), pos(j, 4), pos(j, 5), static_cast<int>(octant)};
-    }
-
-    const std::vector<py::array> arrays = {dem, maskedDem, cosSlope, sinSlope, aspectRad};
-    if (AllFloat32({&dem, &maskedDem, &cosSlope, &sinSlope, &aspectRad})) {
-        return DailyPotentialRadiationSums<float>(arrays, pixelSize, sun, dayOffsets, withCastShadows);
-    }
-    return DailyPotentialRadiationSums<double>(arrays, pixelSize, sun, dayOffsets, withCastShadows);
-}
-
-template <typename T>
-py::array_t<double> CastShadowsOf(const py::array& dem, const py::array& maskedDem, double pixelSize,
-                                  const potential_radiation::SunPosition& position) {
-    const std::vector<GridArray<T>> grids = {GridArray<T>::ensure(dem), GridArray<T>::ensure(maskedDem)};
-    const auto terrain = MakeGrids<T>(grids, pixelSize);
-    py::array_t<double> shadows({static_cast<py::ssize_t>(terrain.nRows), static_cast<py::ssize_t>(terrain.nCols)});
-    double* out = shadows.mutable_data();
-    {
-        py::gil_scoped_release release;
-        potential_radiation::ComputeCastShadows<T>(terrain, position, out);
-    }
-    return shadows;
-}
-
-py::array_t<double> ComputeCastShadows(const py::array& dem, const py::array& maskedDem, double pixelSize,
-                                       double tanZenith, double rayAngle, int octant) {
-    if (octant < 0 || octant > 7 || !(rayAngle > 0)) {
-        throw py::value_error("The octant must be within 0 and 7, and the ray angle positive.");
-    }
-    const potential_radiation::SunPosition position{0, 0, 0, 0, tanZenith, rayAngle, octant};
-    if (AllFloat32({&dem, &maskedDem})) {
-        return CastShadowsOf<float>(dem, maskedDem, pixelSize, position);
-    }
-    return CastShadowsOf<double>(dem, maskedDem, pixelSize, position);
-}
-
 }  // namespace
 
 PYBIND11_MODULE(_hydrobricks, m) {
@@ -294,15 +172,7 @@ PYBIND11_MODULE(_hydrobricks, m) {
     m.def("set_debug_log_level", &SetDebugLogLevel, "Set the log level to debug.");
     m.def("set_message_log_level", &SetMessageLogLevel, "Set the log level to message (standard).");
 
-    m.def("compute_daily_potential_radiation_sums", &ComputeDailyPotentialRadiationSums,
-          "Sum the potential radiation of the sun positions of each day (C++ kernel of "
-          "PotentialSolarRadiation.calculate_daily_potential_radiation). Returns the sums and the largest excess "
-          "of the incidence cosine over 1.",
-          "dem"_a, "masked_dem"_a, "cos_slope"_a, "sin_slope"_a, "aspect_rad"_a, "pixel_size"_a, "positions"_a,
-          "day_offsets"_a, "with_cast_shadows"_a);
-    m.def("compute_cast_shadows", &ComputeCastShadows,
-          "Cast shadows of one sun position (1: shadowed, 0: sunlit, NaN outside the catchment).", "dem"_a,
-          "masked_dem"_a, "pixel_size"_a, "tan_zenith"_a, "ray_angle"_a, "octant"_a);
+    BindPotentialRadiation(m);
 
     py::class_<SettingsModel>(m, "SettingsModel")
         .def(py::init<>())

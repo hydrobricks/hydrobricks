@@ -15,7 +15,7 @@
 #include "HydroUnit.h"
 #include "LandCover.h"
 #include "Logger.h"
-#include "Process.h"
+#include "ProcessBase.h"
 #include "ProcessLateral.h"
 #include "SettingsBasin.h"
 #include "SettingsModel.h"

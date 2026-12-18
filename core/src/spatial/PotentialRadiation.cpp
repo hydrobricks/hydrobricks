@@ -1,7 +1,10 @@
 #include "PotentialRadiation.h"
 
+#include <atomic>
 #include <cstdint>
+#include <exception>
 #include <limits>
+#include <thread>
 
 namespace potential_radiation {
 
@@ -172,14 +175,38 @@ class ShadowMap {
 };
 
 /**
- * Add the potential radiation of one sun position to the sum of its day. The operations follow
- * PotentialSolarRadiation._cos_incidence_from_terms and _calculate_radiation_hock_equation. With the cast shadows, a
- * cell outside the catchment or shadowed adds nothing (its value is NaN or 0 in the Python implementation), so its
- * incidence is not computed: the check of the cosine covers the cells that add to the sum.
+ * The cosine and sine of the aspect of each cell, computed once for all the sun positions.
+ */
+struct AspectTerms {
+    vector<double> cosAspect;
+    vector<double> sinAspect;
+
+    template <typename T>
+    explicit AspectTerms(const TerrainGrids<T>& grids) {
+        const size_t nCells = static_cast<size_t>(grids.nRows) * grids.nCols;
+        cosAspect.resize(nCells);
+        sinAspect.resize(nCells);
+        for (size_t i = 0; i < nCells; ++i) {
+            const auto aspect = static_cast<double>(grids.aspectRad[i]);
+            cosAspect[i] = std::cos(aspect);
+            sinAspect[i] = std::sin(aspect);
+        }
+    }
+};
+
+/**
+ * Add the potential radiation of one sun position to the sum of its day. The terms follow
+ * PotentialSolarRadiation._cos_incidence_from_terms and _calculate_radiation_hock_equation, with
+ * cos(azimuth - aspect) expanded as cos(azimuth) cos(aspect) + sin(azimuth) sin(aspect): no cosine per cell, and
+ * the values differ from the Python ones by rounding only. With the cast shadows, a cell outside the catchment or
+ * shadowed adds nothing (its value is NaN or 0 in the Python implementation), so its incidence is not computed: the
+ * check of the cosine covers the cells that add to the sum.
  */
 template <typename T, typename Shadows>
-double AddSunPosition(const TerrainGrids<T>& grids, const SunPosition& position, const Shadows* shadows,
-                      double* daySum) {
+double AddSunPosition(const TerrainGrids<T>& grids, const AspectTerms& aspect, const SunPosition& position,
+                      const Shadows* shadows, double* daySum) {
+    const double cosAzimuth = std::cos(position.azimuthRad);
+    const double sinAzimuth = std::sin(position.azimuthRad);
     double maxExcess = -std::numeric_limits<double>::infinity();
     for (int row = 0; row < grids.nRows; ++row) {
         const size_t rowStart = static_cast<size_t>(row) * grids.nCols;
@@ -188,9 +215,9 @@ double AddSunPosition(const TerrainGrids<T>& grids, const SunPosition& position,
             if (shadows != nullptr && (std::isnan(grids.maskedDem[i]) || shadows->IsShadowed(row, col))) {
                 continue;
             }
+            const double cosAzimuthToAspect = cosAzimuth * aspect.cosAspect[i] + sinAzimuth * aspect.sinAspect[i];
             const double cosineTerm = position.cosZenith * static_cast<double>(grids.cosSlope[i]) +
-                                      position.sinZenith * static_cast<double>(grids.sinSlope[i]) *
-                                          std::cos(position.azimuthRad - static_cast<double>(grids.aspectRad[i]));
+                                      position.sinZenith * static_cast<double>(grids.sinSlope[i]) * cosAzimuthToAspect;
             if (std::isnan(cosineTerm)) {
                 continue;  // Counts as 0 in the sum.
             }
@@ -208,32 +235,32 @@ double AddSunPosition(const TerrainGrids<T>& grids, const SunPosition& position,
 }
 
 template <typename T, int Octant>
-double AddSunPositionWithShadows(const TerrainGrids<T>& grids, const SunPosition& position, Workspace& ws,
-                                 double* daySum) {
+double AddSunPositionWithShadows(const TerrainGrids<T>& grids, const AspectTerms& aspect, const SunPosition& position,
+                                 Workspace& ws, double* daySum) {
     const ShadowMap<Octant> shadows(grids, position, ws);
-    return AddSunPosition(grids, position, &shadows, daySum);
+    return AddSunPosition(grids, aspect, position, &shadows, daySum);
 }
 
 template <typename T>
-double AddSunPositionWithShadows(const TerrainGrids<T>& grids, const SunPosition& position, Workspace& ws,
-                                 double* daySum) {
+double AddSunPositionWithShadows(const TerrainGrids<T>& grids, const AspectTerms& aspect, const SunPosition& position,
+                                 Workspace& ws, double* daySum) {
     switch (position.octant) {
         case 0:
-            return AddSunPositionWithShadows<T, 0>(grids, position, ws, daySum);
+            return AddSunPositionWithShadows<T, 0>(grids, aspect, position, ws, daySum);
         case 1:
-            return AddSunPositionWithShadows<T, 1>(grids, position, ws, daySum);
+            return AddSunPositionWithShadows<T, 1>(grids, aspect, position, ws, daySum);
         case 2:
-            return AddSunPositionWithShadows<T, 2>(grids, position, ws, daySum);
+            return AddSunPositionWithShadows<T, 2>(grids, aspect, position, ws, daySum);
         case 3:
-            return AddSunPositionWithShadows<T, 3>(grids, position, ws, daySum);
+            return AddSunPositionWithShadows<T, 3>(grids, aspect, position, ws, daySum);
         case 4:
-            return AddSunPositionWithShadows<T, 4>(grids, position, ws, daySum);
+            return AddSunPositionWithShadows<T, 4>(grids, aspect, position, ws, daySum);
         case 5:
-            return AddSunPositionWithShadows<T, 5>(grids, position, ws, daySum);
+            return AddSunPositionWithShadows<T, 5>(grids, aspect, position, ws, daySum);
         case 6:
-            return AddSunPositionWithShadows<T, 6>(grids, position, ws, daySum);
+            return AddSunPositionWithShadows<T, 6>(grids, aspect, position, ws, daySum);
         default:
-            return AddSunPositionWithShadows<T, 7>(grids, position, ws, daySum);
+            return AddSunPositionWithShadows<T, 7>(grids, aspect, position, ws, daySum);
     }
 }
 
@@ -249,33 +276,108 @@ void CastShadows(const TerrainGrids<T>& grids, const SunPosition& position, doub
     }
 }
 
+template <typename T>
+void CheckGrids(const TerrainGrids<T>& grids) {
+    if (grids.nRows <= 0 || grids.nCols <= 0 || grids.dem == nullptr || grids.maskedDem == nullptr) {
+        throw InputError("The terrain grids must not be empty.");
+    }
+    if (!(grids.pixelSize > 0)) {
+        throw InputError("The pixel size must be positive.");
+    }
+}
+
+void CheckSunPosition(const SunPosition& position) {
+    if (position.octant < 0 || position.octant > 7) {
+        throw InputError(std::format("The octant must be within 0 and 7 (got {}).", position.octant));
+    }
+    if (!(position.rayAngle > 0) || !(position.tanZenith > 0)) {
+        throw InputError("The ray angle and the tangent of the zenith must be positive.");
+    }
+}
+
 }  // namespace
 
 template <typename T>
 double ComputeDailySums(const TerrainGrids<T>& grids, std::span<const SunPosition> positions,
-                        std::span<const int> dayOffsets, double* dailySums, bool withCastShadows) {
-    const size_t nCells = static_cast<size_t>(grids.nRows) * grids.nCols;
-    const int nDays = static_cast<int>(dayOffsets.size()) - 1;
-    double maxExcess = -std::numeric_limits<double>::infinity();
-
-    // The days run one after the other: the caller runs several calls in parallel threads (the core does not use
-    // std::thread, as its Process.h shadows the <process.h> that <thread> includes on Windows).
-    Workspace ws;
-    for (int day = 0; day < nDays; ++day) {
-        double* daySum = dailySums + static_cast<size_t>(day) * nCells;
-        std::fill(daySum, daySum + nCells, 0.0);
-        for (int j = dayOffsets[day]; j < dayOffsets[day + 1]; ++j) {
-            const double excess = withCastShadows
-                                      ? AddSunPositionWithShadows(grids, positions[j], ws, daySum)
-                                      : AddSunPosition<T, ShadowMap<0>>(grids, positions[j], nullptr, daySum);
-            maxExcess = std::max(maxExcess, excess);
+                        std::span<const int> dayOffsets, double* dailySums, bool withCastShadows, int nThreads) {
+    CheckGrids(grids);
+    if (grids.cosSlope == nullptr || grids.sinSlope == nullptr || grids.aspectRad == nullptr) {
+        throw InputError("The slope and aspect grids are missing.");
+    }
+    if (dayOffsets.empty()) {
+        throw InputError("The day offsets must hold at least one value.");
+    }
+    for (size_t d = 0; d < dayOffsets.size(); ++d) {
+        if (dayOffsets[d] < 0 || static_cast<size_t>(dayOffsets[d]) > positions.size() ||
+            (d > 0 && dayOffsets[d] < dayOffsets[d - 1])) {
+            throw InputError("The day offsets must increase within the sun positions.");
         }
     }
-    return maxExcess;
+    if (withCastShadows) {
+        for (const auto& position : positions) {
+            CheckSunPosition(position);
+        }
+    }
+
+    const size_t nCells = static_cast<size_t>(grids.nRows) * grids.nCols;
+    const int nDays = static_cast<int>(dayOffsets.size()) - 1;
+    if (nDays == 0) {
+        return -std::numeric_limits<double>::infinity();
+    }
+    const AspectTerms aspect(grids);
+
+    // The days are independent: the threads take them one after the other. Each day is computed whole by one
+    // thread, so the result does not depend on the number of threads.
+    std::atomic<int> nextDay{0};
+    auto worker = [&]() {
+        Workspace ws;
+        double maxExcess = -std::numeric_limits<double>::infinity();
+        for (int day = nextDay++; day < nDays; day = nextDay++) {
+            double* daySum = dailySums + static_cast<size_t>(day) * nCells;
+            std::fill(daySum, daySum + nCells, 0.0);
+            for (int j = dayOffsets[day]; j < dayOffsets[day + 1]; ++j) {
+                const double excess =
+                    withCastShadows ? AddSunPositionWithShadows(grids, aspect, positions[j], ws, daySum)
+                                    : AddSunPosition<T, ShadowMap<0>>(grids, aspect, positions[j], nullptr, daySum);
+                maxExcess = std::max(maxExcess, excess);
+            }
+        }
+        return maxExcess;
+    };
+
+    nThreads = std::clamp(nThreads, 1, nDays);
+    if (nThreads == 1) {
+        return worker();
+    }
+    vector<double> maxExcess(nThreads);
+    vector<std::exception_ptr> errors(nThreads);
+    vector<std::thread> threads;
+    threads.reserve(nThreads);
+    for (int t = 0; t < nThreads; ++t) {
+        threads.emplace_back([&, t]() {
+            try {
+                maxExcess[t] = worker();
+            } catch (...) {
+                errors[t] = std::current_exception();
+                nextDay = nDays;  // Stop the other threads.
+            }
+        });
+    }
+    for (auto& thread : threads) {
+        thread.join();
+    }
+    for (const auto& error : errors) {
+        if (error) {
+            std::rethrow_exception(error);
+        }
+    }
+    return *std::max_element(maxExcess.begin(), maxExcess.end());
 }
 
 template <typename T>
 void ComputeCastShadows(const TerrainGrids<T>& grids, const SunPosition& position, double* shadows) {
+    CheckGrids(grids);
+    CheckSunPosition(position);
     switch (position.octant) {
         case 0:
             return CastShadows<T, 0>(grids, position, shadows);
@@ -297,9 +399,9 @@ void ComputeCastShadows(const TerrainGrids<T>& grids, const SunPosition& positio
 }
 
 template double ComputeDailySums<float>(const TerrainGrids<float>&, std::span<const SunPosition>, std::span<const int>,
-                                        double*, bool);
+                                        double*, bool, int);
 template double ComputeDailySums<double>(const TerrainGrids<double>&, std::span<const SunPosition>,
-                                         std::span<const int>, double*, bool);
+                                         std::span<const int>, double*, bool, int);
 template void ComputeCastShadows<float>(const TerrainGrids<float>&, const SunPosition&, double*);
 template void ComputeCastShadows<double>(const TerrainGrids<double>&, const SunPosition&, double*);
 

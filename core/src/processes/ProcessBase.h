@@ -1,5 +1,5 @@
-#ifndef HYDROBRICKS_PROCESS_H
-#define HYDROBRICKS_PROCESS_H
+#ifndef HYDROBRICKS_PROCESS_BASE_H
+#define HYDROBRICKS_PROCESS_BASE_H
 
 #include <memory>
 
@@ -469,4 +469,4 @@ class Process {
     [[nodiscard]] virtual const vecDouble& GetRates() = 0;
 };
 
-#endif  // HYDROBRICKS_PROCESS_H
+#endif  // HYDROBRICKS_PROCESS_BASE_H

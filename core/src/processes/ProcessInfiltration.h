@@ -3,7 +3,7 @@
 
 #include "Forcing.h"
 #include "Includes.h"
-#include "Process.h"
+#include "ProcessBase.h"
 
 class ProcessInfiltration : public Process {
   public:

@@ -8,8 +8,8 @@
  *
  * The Python layer (PotentialSolarRadiation.calculate_daily_potential_radiation) prepares the terrain grids and the
  * scalar terms of every sun position; this kernel does the per-cell work, which the Python layer can also do itself
- * (its fallback). Both follow the same operations in double precision, in the same order: their results are the
- * same, up to the rounding of the cosine function.
+ * (its fallback). Both compute the same terms in double precision; the kernel expands the cosine of the angle between
+ * the sun azimuth and the aspect (no cosine per cell), so their results differ by rounding only (around 1e-13 W/m2).
  */
 namespace potential_radiation {
 
@@ -45,7 +45,7 @@ struct TerrainGrids {
 /**
  * Sum, for each day, the potential radiation of its sun positions (a missing value counts as 0).
  *
- * The days are computed one after the other: callers run several calls (blocks of days) in parallel threads.
+ * The days are computed in parallel threads, each day whole by one thread: the result does not depend on their number.
  *
  * @param grids The terrain grids.
  * @param positions The sun positions of all the days (only those with the sun above the horizon).
@@ -53,12 +53,15 @@ struct TerrainGrids {
  * (nDays + 1 values).
  * @param dailySums Output: nDays x nRows x nCols sums, row-major.
  * @param withCastShadows Whether to account for the shadows cast by the surrounding topography.
+ * @param nThreads Number of threads (at least 1; at most one per day is used).
+ * @throws InputError If the grids are empty, the day offsets do not increase within the positions, or a sun position
+ * has an invalid octant or angle.
  * @return The largest excess of the cosine of the incidence angle over 1 (before clipping), as a check of the
  * trigonometric terms (-inf if no value was computed).
  */
 template <typename T>
 double ComputeDailySums(const TerrainGrids<T>& grids, std::span<const SunPosition> positions,
-                        std::span<const int> dayOffsets, double* dailySums, bool withCastShadows);
+                        std::span<const int> dayOffsets, double* dailySums, bool withCastShadows, int nThreads = 1);
 
 /**
  * The cast shadows of one sun position (1: shadowed, 0: sunlit, NaN outside the catchment).
@@ -66,6 +69,7 @@ double ComputeDailySums(const TerrainGrids<T>& grids, std::span<const SunPositio
  * @param grids The terrain grids (the slope and aspect are not used).
  * @param position The sun position.
  * @param shadows Output: nRows x nCols values.
+ * @throws InputError If the grids are empty, or the sun position has an invalid octant or angle.
  */
 template <typename T>
 void ComputeCastShadows(const TerrainGrids<T>& grids, const SunPosition& position, double* shadows);

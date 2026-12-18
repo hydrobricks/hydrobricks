@@ -105,9 +105,8 @@ class PotentialSolarRadiation:
         implementation
             'cpp' for the compiled kernel, 'python' for the numpy implementation, or
             'auto' (default) for the compiled kernel when the compiled module offers
-            it and the numpy implementation otherwise. Both follow the same
-            operations: their results differ only in the rounding of the
-            trigonometric functions (around 1e-13 W/m²).
+            it and the numpy implementation otherwise. Both compute the same terms:
+            their results differ by rounding only (around 1e-13 W/m²).
 
         Notes
         -----
@@ -331,6 +330,8 @@ class PotentialSolarRadiation:
 
         The scalar terms of each sun position are computed here, with the same
         expressions as the numpy implementation; the kernel does the per-cell work.
+        The kernel expands cos(azimuth - aspect) instead of computing a cosine per
+        cell: its values differ from the numpy ones by rounding (around 1e-13 W/m²).
         """
         if with_cast_shadows:
             dem_array, pixel_size = self._dem_array_and_pixel_size(dem)
@@ -366,39 +367,22 @@ class PotentialSolarRadiation:
                 )
             day_offsets.append(len(positions))
 
+        # The kernel releases the GIL and computes the days in parallel threads.
         cos_slope, sin_slope, aspect_rad = incidence_terms
-        positions = np.asarray(positions, dtype=float).reshape(-1, 7)
-        day_offsets = np.asarray(day_offsets, dtype=np.int32)
-        n_rows, n_cols = dem_array.shape
-        daily_radiation = np.empty((len(day_of_year), n_rows, n_cols))
-
-        def compute_days(days: range) -> float:
-            # A block of days: the kernel releases the GIL, so the blocks run in
-            # parallel threads. Each day is computed whole by one call, so the result
-            # does not depend on the number of threads.
-            first, last = days.start, days.stop
-            sums, max_excess = _hydrobricks.compute_daily_potential_radiation_sums(
+        daily_radiation, max_excess = (
+            _hydrobricks.compute_daily_potential_radiation_sums(
                 dem_array,
                 masked_dem_data,
                 cos_slope,
                 sin_slope,
                 aspect_rad,
                 float(pixel_size),
-                positions[day_offsets[first] : day_offsets[last]],
-                day_offsets[first : last + 1] - day_offsets[first],
+                np.asarray(positions, dtype=float).reshape(-1, 7),
+                np.asarray(day_offsets, dtype=np.int32),
                 with_cast_shadows,
+                n_threads,
             )
-            daily_radiation[first:last] = sums
-            return max_excess
-
-        # Small blocks balance the load (the days differ in length).
-        n_days = len(day_of_year)
-        block = max(1, min(8, n_days // (4 * n_threads)))
-        blocks = [range(i, min(i + block, n_days)) for i in range(0, n_days, block)]
-        with ThreadPoolExecutor(
-            max_workers=n_threads, thread_name_prefix="hydrobricks-radiation"
-        ) as executor:
-            max_excess = max(executor.map(compute_days, blocks), default=-np.inf)
+        )
 
         if not max_excess < 10 ** (-6):
             raise ConfigurationError(

@@ -2,7 +2,7 @@
 #define HYDROBRICKS_WATER_CONTAINER_H
 
 #include "Includes.h"
-#include "Process.h"
+#include "ProcessBase.h"
 
 class Brick;
 class FluxToBrickInstantaneous;

@@ -7,7 +7,7 @@
 #include "BrickTypes.h"
 #include "ContentTypes.h"
 #include "Parameter.h"
-#include "Process.h"
+#include "ProcessBase.h"
 
 SettingsModel::SettingsModel()
     : _logAll(false),

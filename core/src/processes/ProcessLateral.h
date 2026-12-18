@@ -3,7 +3,7 @@
 
 #include "Forcing.h"
 #include "Includes.h"
-#include "Process.h"
+#include "ProcessBase.h"
 
 class ProcessLateral : public Process {
   public:

@@ -655,9 +655,9 @@ computed once and saved for reuse.
   CPUs available. The result does not depend on it.
 * ``implementation`` — ``'auto'`` *(default)* uses the compiled kernel, and the
   Python (numpy) implementation if the compiled module lacks it; ``'cpp'`` and
-  ``'python'`` force one of them. They give the same values, up to the rounding of
-  the cosine function. The compiled kernel is several times faster (a 25 m DEM of
-  about 250,000 cells, with cast shadows: about 25 s instead of 3 min).
+  ``'python'`` force one of them. Their values differ by rounding only (around
+  1e-13 W/m²). The compiled kernel is several times faster (a 25 m DEM of
+  about 250,000 cells, with cast shadows: about 23 s instead of 3 min).
 
 On subsequent runs, reload the saved annual mean raster instead of recomputing:
 

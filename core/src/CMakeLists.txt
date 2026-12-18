@@ -33,6 +33,7 @@ endif (WIN32)
 # <yaml-cpp/yaml.h> and exposes YAML::Node, so every consumer of core needs its include directories.
 target_link_libraries(core PUBLIC yaml-cpp::yaml-cpp)
 target_link_libraries(core PRIVATE netCDF::netcdf Eigen3::Eigen)
+target_link_libraries(core PUBLIC Threads::Threads)
 target_link_libraries(hydrobricks-cli core Eigen3::Eigen)
 
 # COPY BINARY FILES

@@ -54,6 +54,18 @@ CMake options: `BUILD_TESTS` (ON), `BUILD_CLI` (ON), `BUILD_PYBINDINGS` (ON), `U
 `USE_LTO` (ON, link-time optimization for the optimized configurations), `USE_PGO` (off, profile-guided
 optimization; see the sequence in `ci/pgo_training.py`).
 
+### Type stubs
+
+`python/src/hydrobricks/_hydrobricks.pyi` describes the compiled module for the IDEs and type checkers. It is
+generated: do not edit it. Regenerate it after changing `core/bindings/` and rebuilding the extension
+(`python/tests/test_stubs.py` fails when it is outdated), then run pre-commit to format it.
+
+```bash
+pip install pybind11-stubgen
+python -m pybind11_stubgen hydrobricks._hydrobricks -o python/src
+pre-commit run --files python/src/hydrobricks/_hydrobricks.pyi
+```
+
 ### Documentation
 
 The user documentation (Sphinx, published on Read the Docs) lives in `docs/` and is built from the

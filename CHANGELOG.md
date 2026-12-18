@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `HydroUnits.get(name)`, `get_unit(name)`, `get_units()`, `remove_property(name)` and `to_dataframe(with_units=...)`, and a `units` argument to build hydro units from a DataFrame with plain column names.
 - Radians as a unit (`rad`, `radian`, `radians`): slopes and aspects given in radians are converted to degrees when added to the hydro units.
 
+- Type stubs of the compiled module (`_hydrobricks.pyi`), for code completion and type checking.
+
 ### Changed
 
 - The reservoir response factors, the brick capacities (Socont `A`, HBV `fc`, PREVAH `fc`), the channel width and reference discharge, `reference_swe` and `rho_scale` are now sampled on a log scale in every model, as Socont `k_slow`/`beta` and the GR4J stores already were. Monte Carlo and LHS runs of HBV-96, PREVAH and the Socont `A` therefore draw different sets than before. Lowering a log-scaled minimum to 0 now needs `calibration.scale: {name: linear}`.

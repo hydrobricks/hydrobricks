@@ -347,13 +347,13 @@ PYBIND11_MODULE(_hydrobricks, m) {
             "Initialize the basin.", "spatial_structure"_a);
 
     py::class_<Parameter>(m, "Parameter")
-        .def(py::init<const string&, float>())
+        .def(py::init<const string&, float>(), "name"_a, "value"_a)
         .def_property("name", &Parameter::GetName, &Parameter::SetName)
-        .def_property("value", &Parameter::GetValue, &Parameter::SetValue)
+        .def_property("value", &Parameter::GetValue, py::cpp_function(&Parameter::SetValue, "self"_a, "value"_a))
         .def("get_name", &Parameter::GetName, "Get the parameter name.")
-        .def("set_name", &Parameter::SetName, "Set the parameter name.")
+        .def("set_name", &Parameter::SetName, "Set the parameter name.", "name"_a)
         .def("get_value", &Parameter::GetValue, "Get the parameter value.")
-        .def("set_value", &Parameter::SetValue, "Set the parameter value.")
+        .def("set_value", &Parameter::SetValue, "Set the parameter value.", "value"_a)
         .def("set_modifier", &Parameter::SetModifier, "Set the parameter modifier.", "modifier"_a)
         .def("has_modifier", &Parameter::HasModifier, "Check if the parameter has a modifier.")
         .def("update_from_modifier", &Parameter::UpdateFromModifier, "Update the parameter value using its modifier.",

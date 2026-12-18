@@ -657,7 +657,7 @@ computed once and saved for reuse.
   Python (numpy) implementation if the compiled module lacks it; ``'cpp'`` and
   ``'python'`` force one of them. Their values differ by rounding only (around
   1e-13 W/m²). The compiled kernel is several times faster (a 25 m DEM of
-  about 250,000 cells, with cast shadows: about 23 s instead of 3 min).
+  about 250,000 cells, with cast shadows: about 20 s instead of 3 min).
 
 On subsequent runs, reload the saved annual mean raster instead of recomputing:
 

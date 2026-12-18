@@ -63,6 +63,8 @@ struct Workspace {
     vector<double> mapped;     // Tilted DEM, reference index (rows) x ray (columns).
     vector<double> running;    // Running maximum of each ray.
     vector<uint8_t> shadowed;  // Whether each mapped value is below the running maximum of its ray.
+    vector<int> bandStart;     // First ray of the cells of each reference index.
+    vector<int> bandEnd;       // Past the last ray of the cells of each reference index.
 };
 
 /**
@@ -100,10 +102,23 @@ class ShadowMap {
         // The largest ray id is that of the largest base at ref 0 (ids start at 1; id 0 stays unused).
         _nRays = RayId(nBases - 1, 0) + 1;
 
+        // The cells of a reference index lie on a band of consecutive rays (the ray id increases with the base): only
+        // the bands are filled and scanned. The other values are NaN in the numpy implementation, which changes
+        // neither the running maximum (np.fmax ignores NaN) nor any cell (no cell lies on them).
+        const size_t nMapped = static_cast<size_t>(_nRefs) * _nRays;
+        _ws.mapped.resize(nMapped);
+        _ws.shadowed.resize(nMapped);
+        _ws.bandStart.resize(_nRefs);
+        _ws.bandEnd.resize(_nRefs);
+        for (int ref = 0; ref < _nRefs; ++ref) {
+            _ws.bandStart[ref] = RayId(0, ref);
+            _ws.bandEnd[ref] = RayId(nBases - 1, ref) + 1;
+            double* row = _ws.mapped.data() + static_cast<size_t>(ref) * _nRays;
+            std::fill(row + _ws.bandStart[ref], row + _ws.bandEnd[ref], nan);
+        }
+
         // Map the tilted DEM. Cells sharing a reference index are visited in the grid (row-major) order, so that the
         // last cell written to a mapped value wins, as in the numpy assignment.
-        const size_t nMapped = static_cast<size_t>(_nRefs) * _nRays;
-        _ws.mapped.assign(nMapped, nan);
         auto mapCell = [&](int row, int col) {
             int ref, base;
             RayIndices<Octant>(row, col, _nRows, _nCols, ref, base);
@@ -129,14 +144,13 @@ class ShadowMap {
         }
 
         // Running maximum along the rays, all the rays at once (one reference index after the other).
-        _ws.shadowed.resize(nMapped);
-        _ws.running.assign(_ws.mapped.begin(), _ws.mapped.begin() + _nRays);
-        std::fill(_ws.shadowed.begin(), _ws.shadowed.begin() + _nRays, uint8_t{0});
+        // The maximum starts as NaN: the first value of a ray is its own maximum, and is not shadowed.
+        _ws.running.assign(_nRays, nan);
         double* running = _ws.running.data();
-        for (int ref = 1; ref < _nRefs; ++ref) {
+        for (int ref = 0; ref < _nRefs; ++ref) {
             const double* values = _ws.mapped.data() + static_cast<size_t>(ref) * _nRays;
             uint8_t* shadowed = _ws.shadowed.data() + static_cast<size_t>(ref) * _nRays;
-            for (int ray = 0; ray < _nRays; ++ray) {
+            for (int ray = _ws.bandStart[ref]; ray < _ws.bandEnd[ref]; ++ray) {
                 // np.fmax: the other value when one is NaN (written out, as std::fmax is not inlined everywhere).
                 const double value = values[ray];
                 const double previous = running[ray];

@@ -219,7 +219,7 @@ class PotentialSolarRadiation:
                 if zenith[j] >= 90:
                     continue
 
-                incidence_angle = self._angle_of_incidence_from_terms(
+                cos_incidence = self._cos_incidence_from_terms(
                     zenith[j], azimuth[j], incidence_terms
                 )
                 potential_radiation = self._calculate_radiation_hock_equation(
@@ -227,7 +227,7 @@ class PotentialSolarRadiation:
                     atmos_transmissivity,
                     day_of_year[i],
                     zenith[j],
-                    incidence_angle,
+                    cos_incidence,
                 )
 
                 # Account for cast shadows
@@ -503,23 +503,34 @@ class PotentialSolarRadiation:
             base_ray_ids = yv
             angle = np.tan((azimuth - 90) * TO_RAD)
 
+        # The arrays below are computed in place, on as few temporaries as possible
+        # (this runs for every sun position); the arithmetic is unchanged.
+
         # Computation of the solar ray paths for each pixel (rays with different IDs).
-        ray_ids = base_ray_ids - ref_grid / angle  # Adding the offset (from azimuth)
-        ray_ids = ray_ids - np.nanmin(ray_ids)  # Set all IDs to positive values
-        ray_ids = ray_ids.astype(int) + 1  # Convert to int
+        ray_ids = ref_grid / angle
+        np.subtract(base_ray_ids, ray_ids, out=ray_ids)  # Offset (from azimuth)
+        ray_ids -= np.min(ray_ids)  # Set all IDs to positive values
+        ray_ids = ray_ids.astype(np.intp)  # Convert to int
+        ray_ids += 1
 
         # Compute the tilted DEM
-        orthogonal_distance = ref_grid + base_ray_ids / angle  # Projected distance
-        tilt_heights = orthogonal_distance * pixel_size / np.tan(zenith * TO_RAD)
-        tilted_dem = dem + tilt_heights  # DEM after tilt of zenith °, azimuthal dir.
+        tilted_dem = base_ray_ids / angle
+        tilted_dem += ref_grid  # Projected (orthogonal) distance
+        tilted_dem *= pixel_size
+        tilted_dem /= np.tan(zenith * TO_RAD)  # Tilt heights
+        np.add(dem, tilted_dem, out=tilted_dem)  # DEM tilted by the zenith angle
 
-        # Remapping of the solar rays on another matrix to process them.
-        # Mapping of the tilted DEM from solar rays ...
-        mapped = np.full((np.nanmax(ray_ids) + 1, np.max(ref_grid) + 1), np.nan)
-        mapped[ray_ids, ref_grid] = tilted_dem  # ... to row/columns.
+        # Remapping of the solar rays on another matrix to process them: the
+        # tilted DEM is mapped from the solar rays to rows/columns (as flat
+        # indices, for a faster scatter and gather).
+        n_cols = int(np.max(ref_grid)) + 1
+        flat_ids = ray_ids * n_cols
+        flat_ids += ref_grid
+        mapped = np.full((int(ray_ids.max()) + 1, n_cols), np.nan)
+        mapped.ravel()[flat_ids] = tilted_dem
         accumulated = np.fmax.accumulate(mapped, axis=1)
-        cast_sh = (accumulated > mapped).astype(float)
-        cast_shadows = cast_sh[ray_ids, ref_grid]
+        shadowed = accumulated > mapped
+        cast_shadows = shadowed.ravel()[flat_ids].astype(float)
 
         # Put the mask back on (we previously needed the surrounding topography).
         cast_shadows[np.isnan(masked_dem)] = np.nan
@@ -702,7 +713,7 @@ class PotentialSolarRadiation:
         atmos_transmissivity: float,
         day_of_year: int | float,
         zenith: float,
-        incidence_angle: np.array,
+        cos_incidence: np.array,
     ) -> np.array:
         """
         Hock (2005) equation to compute the potential clear-sky direct solar
@@ -758,7 +769,7 @@ class PotentialSolarRadiation:
         # Hock equation (Hock, 1999) to compute the potential
         # clear-sky direct solar radiation
         if zenith > 90 - 1e-10:
-            empty_matrix = np.zeros(incidence_angle.shape)
+            empty_matrix = np.zeros(cos_incidence.shape)
             # Set border values to nan
             empty_matrix[0, :] = np.nan
             empty_matrix[-1, :] = np.nan
@@ -772,7 +783,7 @@ class PotentialSolarRadiation:
             * ((ES_SM_AXIS / current_se_dist) ** 2)
             * atmos_transmissivity
             ** (local_pressure / (SEA_ATM_PRESSURE * np.cos(zenith * TO_RAD)))
-            * np.cos(incidence_angle)
+            * cos_incidence
         )
 
         return solar_radiation
@@ -849,6 +860,27 @@ class PotentialSolarRadiation:
         The angle of incidence of :meth:`_calculate_angle_of_incidence`, from the
         terrain terms of :meth:`_incidence_terms`.
         """
+        return np.arccos(
+            PotentialSolarRadiation._cos_incidence_from_terms(
+                zenith, azimuth, terms, tolerance
+            )
+        )
+
+    @staticmethod
+    def _cos_incidence_from_terms(
+        zenith: float,
+        azimuth: float,
+        terms: tuple[np.ndarray, np.ndarray, np.ndarray],
+        tolerance: float = 10 ** (-6),
+    ) -> np.ndarray:
+        """
+        The cosine of the angle of incidence, from the terrain terms of
+        :meth:`_incidence_terms`.
+
+        The angle is at most 90°: the cosine is 0 for a surface facing away from
+        the sun, which then gets no direct radiation (exactly 0, where the
+        cosine of a 90° angle is 6e-17 in floating point).
+        """
         cos_slope, sin_slope, aspect_rad = terms
 
         # Solar zenith and azimuth on a slope
@@ -859,9 +891,7 @@ class PotentialSolarRadiation:
             np.sin(zenith_rad) * sin_slope * np.cos(azimuth_rad - aspect_rad)
         )
 
-        if np.nanmax(np.abs(cosine_term) - 1) < tolerance:
-            incidence_angle = np.arccos(np.clip(cosine_term, -1, 1))
-        else:
+        if not np.nanmax(np.abs(cosine_term) - 1) < tolerance:
             raise ConfigurationError(
                 "Argument of arccos is above or below 1.",
                 parameter_name="cosine_term",
@@ -869,10 +899,8 @@ class PotentialSolarRadiation:
                 reason="Value outside [-1, 1] range",
             )
 
-        # Angle of incidence matrix
-        incidence_angle[incidence_angle > 90 * TO_RAD] = 90 * TO_RAD
-
-        return incidence_angle
+        # An angle capped at 90°: a cosine between 0 and 1.
+        return np.clip(cosine_term, 0, 1, out=cosine_term)
 
     def _save_potential_radiation_netcdf(
         self,

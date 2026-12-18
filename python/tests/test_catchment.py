@@ -591,6 +591,62 @@ def test_connectivity_on_discontinuous_hydro_units():
     assert df.empty is False
 
 
+@pytest.mark.filterwarnings("ignore:`in1d` is deprecated:DeprecationWarning")
+@pytest.mark.parametrize("site", ["sitter", "rhone"])
+def test_within_unit_flow_accumulation_matches_per_unit_pysheds_runs(site):
+    from hydrobricks._optional import pyshedsGrid
+    from hydrobricks.preprocessing.catchment_connectivity import (
+        _within_unit_flow_accumulation,
+    )
+
+    if site == "sitter":
+        catchment = _discretize_sitter()
+    else:
+        catchment = hb.Catchment(RHONE_OUTLINE)
+        catchment.extract_dem(RHONE_DEM)
+        catchment.load_hydro_units_from_csv(RHONE_HUS)
+        catchment.load_unit_ids_from_raster(RHONE_UIDS)
+
+    grid = pyshedsGrid.from_raster(catchment.dem.files[0])
+    dem = grid.read_raster(catchment.dem.files[0])
+    dem = grid.resolve_flats(grid.fill_depressions(grid.fill_pits(dem)))
+    flow_dir = grid.flowdir(dem, routing="d8", nodata_out=np.int64(0))
+    unit_ids = catchment.hydro_units.get("id")
+
+    # The former implementation: one masked pysheds accumulation per unit.
+    expected = np.zeros(catchment.map_unit_ids.shape)
+    for unit_id in unit_ids:
+        acc = grid.accumulation(
+            flow_dir,
+            mask=catchment.map_unit_ids == unit_id,
+            routing="d8",
+            nodata_out=np.float64(0),
+        )
+        expected = np.maximum(expected, acc.view(np.ndarray))
+
+    result = _within_unit_flow_accumulation(
+        np.asarray(flow_dir.view(np.ndarray), dtype=np.int64),
+        catchment.map_unit_ids,
+        np.asarray(unit_ids),
+    )
+
+    np.testing.assert_array_equal(result, expected)
+
+
+def test_units_mean_lat_lon_match_the_per_unit_values():
+    catchment = _discretize_sitter()
+    unit_ids = catchment.hydro_units.get("id").tolist()
+
+    lat, lon = catchment._extract_units_mean_lat_lon(unit_ids)
+
+    expected = [
+        catchment.extract_unit_mean_lat_lon(catchment.map_unit_ids == unit_id)
+        for unit_id in unit_ids
+    ]
+    np.testing.assert_array_equal(lat, [value[0] for value in expected])
+    np.testing.assert_array_equal(lon, [value[1] for value in expected])
+
+
 def _discretize_sitter(**kwargs) -> "hb.Catchment":
     """Discretize the Sitter catchment by elevation and aspect (87 units)."""
     catchment = hb.Catchment(SITTER_OUTLINE)

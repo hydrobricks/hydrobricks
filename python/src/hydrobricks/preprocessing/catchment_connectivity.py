@@ -123,18 +123,12 @@ class CatchmentConnectivity:
             {"id": unit_ids, "connectivity": [{} for _ in range(len(unit_ids))]}
         )
 
-        # Loop over every hydro unit id and compute the flow accumulation
-        flow_acc_tot = np.zeros_like(self.catchment.map_unit_ids)
-        for unit_id in df["id"]:
-            mask_unit = self.catchment.map_unit_ids == unit_id
-            flow_acc = grid.accumulation(
-                flow_dir, mask=mask_unit, routing="d8", nodata_out=np.float64(0)
-            )
-            flow_acc_np = flow_acc.view(np.ndarray)
-            flow_acc_tot = np.maximum(flow_acc_tot, flow_acc_np)
-
-        # Transform to numpy arrays
-        flow_dir = flow_dir.view(np.ndarray)
+        # Flow accumulation within each hydro unit (equivalent to one masked
+        # accumulation per unit, computed in a single pass)
+        flow_dir = np.asarray(flow_dir.view(np.ndarray), dtype=np.int64)
+        flow_acc_tot = _within_unit_flow_accumulation(
+            flow_dir, self.catchment.map_unit_ids, df["id"].to_numpy()
+        )
 
         # Compute the connectivity
         self._sum_contributing_flow_acc(df, flow_acc_tot, flow_dir)
@@ -387,61 +381,146 @@ class CatchmentConnectivity:
         """
         # Map each unit id to its (mutable) connectivity dict for O(1) lookups.
         # The dicts are shared with the DataFrame, so mutating them updates df
-        # in place and avoids a full-DataFrame scan per cell.
+        # in place.
         connect_by_id = dict(zip(df["id"].values, df["connectivity"].values))
 
-        # D8 flow direction codes mapped to (row, col) offsets:
-        # [N,  NE,  E, SE, S, SW, W, NW]
-        # [64, 128, 1, 2,  4, 8, 16, 32]
-        d8_offsets = {
-            1: (0, 1),
-            2: (1, 1),
-            4: (1, 0),
-            8: (1, -1),
-            16: (0, -1),
-            32: (-1, -1),
-            64: (-1, 0),
-            128: (-1, 1),
-        }
+        unit_map = np.asarray(self.catchment.map_unit_ids)
+        n_rows, n_cols = unit_map.shape
+        units = unit_map.ravel()
+        codes = flow_dir.ravel()
 
-        # Loop over every cell in the flow accumulation grid
-        for i in range(flow_acc.shape[0]):
-            for j in range(flow_acc.shape[1]):
-                # Get the unit id of the current cell
-                unit_id = int(self.catchment.map_unit_ids[i, j])
-                if unit_id == 0:
-                    continue
+        # Cells of a hydro unit with a flow direction (pits and flats are <= 0)
+        cells = np.flatnonzero((units != 0) & (codes > 0))
+        known = np.isin(codes[cells], _D8_CODES)
+        if not known.all():
+            raise DataError(
+                "Unknown flow direction.",
+                data_type="flow direction",
+                reason="Invalid flow direction value",
+            )
 
-                # Get the flow direction of the current cell
-                flow_dir_cell = flow_dir[i, j]
-                if flow_dir_cell <= 0:
-                    continue
+        # The cell to which each cell flows, skipping flows out of the grid
+        direction = np.searchsorted(_D8_CODES, codes[cells])
+        rows = cells // n_cols + _D8_ROW_OFFSETS[direction]
+        cols = cells % n_cols + _D8_COL_OFFSETS[direction]
+        inside = (rows >= 0) & (rows < n_rows) & (cols >= 0) & (cols < n_cols)
+        cells = cells[inside]
+        next_cells = rows[inside] * n_cols + cols[inside]
 
-                # Get the cell to which the current cell flows
-                offset = d8_offsets.get(int(flow_dir_cell))
-                if offset is None:
-                    raise DataError(
-                        "Unknown flow direction.",
-                        data_type="flow direction",
-                        reason="Invalid flow direction value",
-                    )
-                i_next, j_next = i + offset[0], j + offset[1]
+        # Keep the cells that flow to another unit (or out of the catchment)
+        unit_from = units[cells].astype(np.int64)
+        unit_to = units[next_cells].astype(np.int64)
+        crossing = unit_from != unit_to
+        cells = cells[crossing]
+        unit_from = unit_from[crossing]
+        unit_to = unit_to[crossing]
 
-                if (
-                    i_next < 0
-                    or i_next >= flow_acc.shape[0]
-                    or j_next < 0
-                    or j_next >= flow_acc.shape[1]
-                ):
-                    continue
+        # Sum the flow accumulation per (unit, downstream unit) pair. The pairs
+        # are added in order of their first cell (row-major), as the order of
+        # the keys decides the ties when normalizing and rounding.
+        pairs = np.stack([unit_from, unit_to], axis=1)
+        pairs, first, inverse = np.unique(
+            pairs, axis=0, return_index=True, return_inverse=True
+        )
+        sums = np.bincount(
+            inverse.ravel(), weights=flow_acc.ravel()[cells], minlength=len(pairs)
+        )
+        for k in np.argsort(first, kind="stable"):
+            connect = connect_by_id[int(pairs[k, 0])]
+            unit_id_next = int(pairs[k, 1])
+            connect[unit_id_next] = connect.get(unit_id_next, 0) + float(sums[k])
 
-                unit_id_next = int(self.catchment.map_unit_ids[i_next, j_next])
 
-                if unit_id_next == unit_id:
-                    continue
+# D8 flow direction codes (sorted) and the (row, col) offsets they point to
+_D8_CODES = np.array([1, 2, 4, 8, 16, 32, 64, 128], dtype=np.int64)
+_D8_ROW_OFFSETS = np.array([0, 1, 1, 1, 0, -1, -1, -1], dtype=np.int64)
+_D8_COL_OFFSETS = np.array([1, 1, 0, -1, -1, -1, 0, 1], dtype=np.int64)
 
-                # If the current cell flows to a different unit, add a connection
-                connect = connect_by_id[unit_id]
-                connect[unit_id_next] = connect.get(unit_id_next, 0) + float(
-                    flow_acc[i, j]
-                )
+
+def _within_unit_flow_accumulation(
+    flow_dir: np.ndarray, unit_map: np.ndarray, unit_ids: np.ndarray
+) -> np.ndarray:
+    """
+    Compute the flow accumulation of every hydro unit in a single pass.
+
+    Gives the same values as running the pysheds D8 accumulation once per hydro
+    unit, masked to that unit, and keeping the maximum over the units: each cell
+    holds the number of upstream cells of its own unit, or, when larger, the
+    accumulation another unit pours into it (pysheds keeps the values that flow
+    into the masked cells).
+
+    Parameters
+    ----------
+    flow_dir
+        2D array of D8 flow direction codes (pysheds dirmap, 0 for no data).
+    unit_map
+        2D array of the hydro unit ids (0 outside the units).
+    unit_ids
+        The ids of the hydro units.
+
+    Returns
+    -------
+    np.ndarray
+        2D array of the flow accumulation.
+    """
+    n_rows, n_cols = flow_dir.shape
+    n_cells = flow_dir.size
+    units = np.asarray(unit_map).ravel()
+    codes = flow_dir.ravel()
+    in_unit = np.isin(units, unit_ids)
+
+    # Each cell counts itself, unless it has no data
+    acc = (in_unit & (codes != 0)).astype(np.float64)
+
+    # The cell each cell drains to, following pysheds: cells without a valid
+    # direction drain to themselves, as do cells pointing out of the grid
+    # (where a cell is on two borders, the last of left, right, top, bottom
+    # decides, as in pysheds).
+    valid = in_unit & np.isin(codes, _D8_CODES)
+    direction = np.searchsorted(_D8_CODES, codes)
+    direction[~valid] = 0
+    full_offsets = (_D8_ROW_OFFSETS * n_cols + _D8_COL_OFFSETS)[direction]
+    offsets = full_offsets.copy()
+    cells = np.arange(n_cells, dtype=np.int64)
+    col = cells % n_cols
+    row_offset = _D8_ROW_OFFSETS[direction]
+    col_offset = _D8_COL_OFFSETS[direction]
+    borders = [
+        (col == 0, col_offset < 0),
+        (col == n_cols - 1, col_offset > 0),
+        (cells < n_cols, row_offset < 0),
+        (cells >= n_cells - n_cols, row_offset > 0),
+    ]
+    for on_border, outward in borders:
+        offsets[on_border] = np.where(outward, 0, full_offsets)[on_border]
+    offsets[~valid] = 0
+    targets = cells + offsets
+
+    # Flow links within a unit, and links into another unit's cells
+    links = np.flatnonzero(valid & (targets != cells))
+    same_unit = units[targets[links]] == units[links]
+    internal = links[same_unit]
+    leaving = links[~same_unit]
+
+    # Accumulate along the internal links, from the cells without inflow
+    indegree = np.bincount(targets[internal], minlength=n_cells)
+    has_link = np.zeros(n_cells, dtype=bool)
+    has_link[internal] = True
+    front = internal[indegree[internal] == 0]
+    while front.size:
+        downstream = targets[front]
+        np.add.at(acc, downstream, acc[front])
+        np.subtract.at(indegree, downstream, 1)
+        downstream = np.unique(downstream)
+        front = downstream[(indegree[downstream] == 0) & has_link[downstream]]
+
+    # What the cells of one unit pour into a cell of another unit (or outside)
+    if leaving.size:
+        received = np.stack([targets[leaving], units[leaving].astype(np.int64)])
+        pairs, inverse = np.unique(received, axis=1, return_inverse=True)
+        poured = np.bincount(inverse.ravel(), weights=acc[leaving])
+        inflow = np.zeros(n_cells)
+        np.maximum.at(inflow, pairs[0], poured)
+        acc = np.maximum(acc, inflow)
+
+    return acc.reshape(n_rows, n_cols)

@@ -315,6 +315,50 @@ def test_discretize_by_aspect_rejects_other_class_counts():
         )
 
 
+@pytest.mark.parametrize("criterion", ["elevation", "slope", "radiation"])
+def test_discretize_by_quantiles_conserves_the_area(criterion):
+    """The cells at the maximum belong to the last band: the upper edge of the
+    bands is exclusive, so they used to be left out of the hydro units."""
+    if not has_required_packages():
+        return
+    catchment = hb.Catchment(SITTER_OUTLINE)
+    catchment.extract_dem(SITTER_DEM)
+    if criterion == "radiation":
+        # Any field with a value in every cell will do.
+        catchment.solar_radiation.mean_annual_radiation = catchment.dem_data / 10
+    catchment.discretize_by(
+        criteria=[criterion],
+        **{f"{criterion}_method": "quantiles", f"{criterion}_number": 4},
+    )
+
+    inside = ~np.isnan(catchment.dem_data)
+    assert len(catchment.hydro_units.hydro_units) == 4
+    assert np.all(catchment.map_unit_ids[inside] > 0)
+
+
+def test_discretize_by_warns_about_cells_outside_the_limits(caplog):
+    """Cells beyond fixed limits belong to no hydro unit: it must not be silent."""
+    if not has_required_packages():
+        return
+    catchment = hb.Catchment(SITTER_OUTLINE)
+    catchment.extract_dem(SITTER_DEM)
+    with caplog.at_level(logging.WARNING):
+        catchment.discretize_by(["elevation"], elevation_distance=100)
+    assert "belong to no hydro unit" not in caplog.text
+
+    with caplog.at_level(logging.WARNING):
+        catchment = hb.Catchment(SITTER_OUTLINE)
+        catchment.extract_dem(SITTER_DEM)
+        catchment.discretize_by(
+            ["elevation"], elevation_distance=100, max_elevation=1500
+        )
+    n_outside = np.count_nonzero(catchment.dem_data >= 1500)
+    assert n_outside > 0
+    assert f"{n_outside} cells" in caplog.text
+    assert "belong to no hydro unit" in caplog.text
+    assert "'max_elevation'" in caplog.text
+
+
 def test_solar_declination_jan():
     res = math.radians(-22.019)  # From https://www.suncalc.org/
     assert hb.Catchment.get_solar_declination_rad(10) == pytest.approx(res, abs=0.001)

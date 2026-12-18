@@ -611,6 +611,24 @@ mm/d):
    nse = socont.eval('nse', obs_ts)
    kge_2012 = socont.eval('kge_2012', obs_ts)
 
+Discharge recorded in m³/s can be loaded directly by declaring its units and the
+area drained at the gauge (in m²). The series is then converted to mm per time
+step on loading, so it is used exactly as above:
+
+.. code-block:: python
+
+   area = hydro_units.get_subbasin_areas()['drained'].max()  # at the outlet [m2]
+
+   obs = hb.DischargeObservations(
+      '1981-01-01', '2020-12-31', units='m3/s', drained_area=area
+   )
+   obs.load_from_csv(
+      '/path/to/obs.csv',
+      column_time='Date',
+      time_format='%d/%m/%Y',
+      content={'discharge': 'Discharge (m3/s)'}
+   )
+
 Metrics are provided by the `HydroErr package <https://hydroerr.readthedocs.io>`_.
 Any metric from their
 `full list <https://hydroerr.readthedocs.io/en/stable/list_of_metrics.html>`_

@@ -197,7 +197,8 @@ Additional keyword arguments control each criterion independently:
    * - ``elevation_number``
      - Number of bands for the quantiles method; default ``100``.
    * - ``min_elevation`` / ``max_elevation``
-     - Force the elevation range.
+     - Force the elevation range. Cells outside it belong to no hydro unit
+       (a warning gives their area).
    * - ``slope_method``
      - ``'equal_intervals'`` or ``'quantiles'``; default ``'equal_intervals'``.
    * - ``slope_distance``
@@ -205,7 +206,8 @@ Additional keyword arguments control each criterion independently:
    * - ``slope_number``
      - Number of slope bands for quantiles; default ``6``.
    * - ``min_slope`` / ``max_slope``
-     - Force the slope range (degrees); defaults ``0`` / ``90``.
+     - Force the slope range (degrees); defaults ``0`` / ``90``. Same warning for the
+       cells outside it.
    * - ``aspect_classes``
      - ``4`` (N, E, S, W; default) or ``8`` (N, NE, E, SE, S, SW, W, NW). The
        sectors are centred on their direction, so N spans 337.5–22.5° with 8
@@ -221,7 +223,7 @@ Additional keyword arguments control each criterion independently:
    * - ``radiation_number``
      - Number of radiation bands for quantiles; default ``5``.
    * - ``min_radiation`` / ``max_radiation``
-     - Force the radiation range.
+     - Force the radiation range. Same warning for the cells outside it.
    * - ``sub_catchments``
      - Path to a vector file of sub-catchment polygons; required when
        ``'sub_catchments'`` is in ``criteria``.

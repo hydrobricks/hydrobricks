@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import heapq
+import logging
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -19,6 +20,8 @@ if HAS_SCIPY:
 
 if TYPE_CHECKING:
     from hydrobricks.catchment import Catchment
+
+logger = logging.getLogger(__name__)
 
 
 class CatchmentDiscretization:
@@ -328,9 +331,8 @@ class CatchmentDiscretization:
                     criteria_dict["elevation"].append(elevations[i : i + 2])
             elif elevation_method == "quantiles":
                 # 'number' bands need number + 1 edges.
-                elevations = np.nanquantile(
-                    self.catchment.dem_data,
-                    np.linspace(0, 1, num=elevation_number + 1),
+                elevations = self._quantile_edges(
+                    self.catchment.dem_data, elevation_number
                 )
                 for i in range(len(elevations) - 1):
                     criteria_dict["elevation"].append(elevations[i : i + 2])
@@ -356,9 +358,8 @@ class CatchmentDiscretization:
                 for i in range(len(slopes) - 1):
                     criteria_dict["slope"].append(slopes[i : i + 2])
             elif slope_method == "quantiles":
-                slopes = np.nanquantile(
-                    self.catchment.topography.slope,
-                    np.linspace(0, 1, num=slope_number + 1),
+                slopes = self._quantile_edges(
+                    self.catchment.topography.slope, slope_number
                 )
                 for i in range(len(slopes) - 1):
                     criteria_dict["slope"].append(slopes[i : i + 2])
@@ -400,9 +401,9 @@ class CatchmentDiscretization:
                 for i in range(len(radiations) - 1):
                     criteria_dict["radiation"].append(radiations[i : i + 2])
             elif radiation_method == "quantiles":
-                radiations = np.nanquantile(
+                radiations = self._quantile_edges(
                     self.catchment.solar_radiation.mean_annual_radiation,
-                    np.linspace(0, 1, num=radiation_number + 1),
+                    radiation_number,
                 )
                 for i in range(len(radiations) - 1):
                     criteria_dict["radiation"].append(radiations[i : i + 2])
@@ -462,6 +463,7 @@ class CatchmentDiscretization:
             )
             for name, values in criteria_dict.items()
         ]
+        self._warn_cells_outside_limits(criteria_dict, class_maps)
         n_classes = [len(values) for values in criteria_dict.values()]
         valid = ~np.isnan(self.catchment.dem_data)
         for class_map in class_maps:
@@ -628,6 +630,75 @@ class CatchmentDiscretization:
         self.catchment.get_hydro_units_attributes()
         self.catchment.hydro_units.populate_bounded_instance()
 
+    @staticmethod
+    def _quantile_edges(data: np.ndarray, number: int) -> np.ndarray:
+        """The edges of the bands holding the same number of cells.
+
+        The bands are half-open (``[min, max)``), so the last edge is moved just
+        above the maximum: the cells at the maximum would belong to no band, and
+        their area would be lost.
+
+        Parameters
+        ----------
+        data
+            The values to split into bands (NaN = ignored).
+        number
+            The number of bands.
+
+        Returns
+        -------
+        The ``number + 1`` edges of the bands.
+        """
+        edges = np.nanquantile(data, np.linspace(0, 1, num=number + 1))
+        edges[-1] = np.nextafter(edges[-1], np.inf)
+        return edges
+
+    def _warn_cells_outside_limits(
+        self, criteria_dict: dict[str, list], class_maps: list[np.ndarray]
+    ) -> None:
+        """Warn when catchment cells lie outside the bands of a criterion.
+
+        This happens with fixed limits (e.g. 'max_radiation') narrower than the
+        range of the values: these cells belong to no hydro unit.
+
+        Parameters
+        ----------
+        criteria_dict
+            The classes of each criterion.
+        class_maps
+            The class of every cell for each criterion (-1 = none), in the order of
+            ``criteria_dict``.
+        """
+        inside = ~np.isnan(self.catchment.dem_data)
+        n_cells = np.count_nonzero(inside)
+        units = {"elevation": "m", "slope": "deg", "radiation": "W/m2"}
+        for (name, bands), class_map in zip(criteria_dict.items(), class_maps):
+            if name not in units or not bands:
+                continue
+            data = np.asarray(self._criterion_data(name))
+            outside = inside & (class_map < 0) & ~np.isnan(data)
+            n_outside = np.count_nonzero(outside)
+            if n_outside == 0:
+                continue
+            area = n_outside * self.catchment.get_dem_pixel_area() / 1e6
+            logger.warning(
+                f"{n_outside} cells ({area:.3g} km2, {100 * n_outside / n_cells:.2g} % "
+                f"of the catchment) have a {name} outside the limits of the bands "
+                f"({bands[0][0]:g} to {bands[-1][1]:g} {units[name]}, upper limit "
+                f"excluded) and belong to no hydro unit: their area is lost. The "
+                f"{name} of the catchment spans {np.nanmin(data[inside]):.1f} to "
+                f"{np.nanmax(data[inside]):.1f} {units[name]}; adapt 'min_{name}' "
+                f"and 'max_{name}' to cover it."
+            )
+
+    def _criterion_data(self, name: str) -> np.ndarray:
+        """The per-cell values of a banded criterion."""
+        if name == "elevation":
+            return self.catchment.dem_data
+        if name == "slope":
+            return self.catchment.topography.slope
+        return self.catchment.solar_radiation.mean_annual_radiation
+
     def _criterion_class_map(
         self,
         name: str,
@@ -659,11 +730,7 @@ class CatchmentDiscretization:
         """
         shape = self.catchment.dem_data.shape
         if name in ("elevation", "slope", "radiation"):
-            data = {
-                "elevation": self.catchment.dem_data,
-                "slope": self.catchment.topography.slope,
-                "radiation": self.catchment.solar_radiation.mean_annual_radiation,
-            }[name]
+            data = self._criterion_data(name)
             # The bands are contiguous: band i is [edges[i], edges[i + 1]).
             edges = np.array([values[0][0]] + [band[1] for band in values])
             with np.errstate(invalid="ignore"):

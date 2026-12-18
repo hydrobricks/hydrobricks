@@ -96,6 +96,7 @@ An annotated example
      file: discharge.csv
      time: {column: Date, format: "%d/%m/%Y"}
      column: Discharge (mm/d)
+     units: mm                 # default; 'm3/s' is converted with the catchment area
 
    periods:
      calibration: [1981-01-01, 2000-12-31]

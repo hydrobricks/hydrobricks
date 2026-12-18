@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `HydroUnits.get(name)`, `get_unit(name)`, `get_units()`, `remove_property(name)` and `to_dataframe(with_units=...)`, and a `units` argument to build hydro units from a DataFrame with plain column names.
 - Radians as a unit (`rad`, `radian`, `radians`): slopes and aspects given in radians are converted to degrees when added to the hydro units.
 
+- Discretization: a warning gives the number of cells and the area left out of the hydro units by fixed limits (`min_`/`max_elevation`, `_slope`, `_radiation`) narrower than the range of the values. They used to be dropped silently.
 - Type stubs of the compiled module (`_hydrobricks.pyi`), for code completion and type checking.
 
 ### Changed
@@ -39,6 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Compiled module: `ModelHydro.add_action()` keeps the action alive (the model was left with a dangling pointer if the caller dropped it) and rejects `None`; `ModelHydro.add_time_series()`, which always raised an error, works; `LogNull` can be used in a `with` block and restores the previous log level instead of always the standard one.
 - The check of the incidence-angle cosine in the potential radiation raised a `TypeError` (wrong keyword arguments) instead of its `ConfigurationError`.
 - `HydroUnits.set_connectivity()` always skipped the second line of a file, taking it for the units row: a connectivity file without one lost its first hydro unit.
+- Discretization with the `quantiles` method (elevation, slope or radiation): the cells at the maximum value, usually a single one, belonged to no hydro unit and their area was lost. They are now in the last band.
 - Ensemble selection: `dedup_tol`, the warning on nearly identical sets and `ParameterEnsemble.spread()` measured log-scaled parameters in real units, so a parameter spanning several decades counted as identical over all but its top one. They now measure every parameter in the space it was sampled in.
 
 

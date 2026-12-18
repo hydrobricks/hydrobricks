@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import shutil
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -30,6 +31,7 @@ from hydrobricks._exceptions import (
     ModelError,
 )
 from hydrobricks._optional import HAS_RASTERIO, HAS_XARRAY, rasterio, rxr, xr
+from hydrobricks.time_series import _available_cpus
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +67,7 @@ class PotentialSolarRadiation:
         steps_per_hour: int = 4,
         with_cast_shadows: bool = True,
         cache_dir: str | Path | None = None,
+        n_threads: int | None = None,
     ) -> None:
         """
         Compute the daily mean potential clear-sky direct solar radiation
@@ -94,6 +97,9 @@ class PotentialSolarRadiation:
             into output_path instead of recomputing. Note that the cache holds
             an extra copy of the daily radiation netCDF file per key, which can
             be large. Default: None (caching disabled).
+        n_threads
+            Number of threads computing the days in parallel. Default: None (the
+            CPUs available to the process). The result does not depend on it.
 
         Notes
         -----
@@ -185,8 +191,13 @@ class PotentialSolarRadiation:
         # Create array for the daily potential radiation
         daily_radiation = np.full((len(day_of_year), n_rows, n_cols), np.nan)
 
-        # Loop over the days of the year
-        for i in range(len(day_of_year)):
+        # Terms that do not change with the sun position, computed once.
+        incidence_terms = self._incidence_terms(slope, aspect)
+        if with_cast_shadows:
+            dem_array, pixel_size = self._dem_array_and_pixel_size(dem)
+
+        # Compute each day of the year
+        def compute_day(i: int) -> None:
             # Print every 10 days
             if day_of_year[i] % 10 == 0:
                 logger.debug(f"Computing radiation for day {day_of_year[i]}")
@@ -200,16 +211,16 @@ class PotentialSolarRadiation:
             zenith = self.get_solar_zenith(ha_list, lat_rad, solar_declin[i])
             azimuth = self.get_solar_azimuth_to_south(ha_list, lat_rad, solar_declin[i])
 
-            # Potential radiation over the time intervals
-            inter_pot_radiation = np.full((len(ha_list), n_rows, n_cols), np.nan)
+            # Sum of the potential radiation over the time intervals (a missing
+            # value counts as 0, as in a nansum).
+            day_sum = np.zeros((n_rows, n_cols))
             for j in range(len(zenith)):
                 # Shorten computation time, because if zenith >= 90 : no irradiation.
                 if zenith[j] >= 90:
-                    inter_pot_radiation[j, :, :] = np.zeros_like(zenith[j])
                     continue
 
-                incidence_angle = self._calculate_angle_of_incidence(
-                    zenith[j], slope, azimuth[j], aspect
+                incidence_angle = self._angle_of_incidence_from_terms(
+                    zenith[j], azimuth[j], incidence_terms
                 )
                 potential_radiation = self._calculate_radiation_hock_equation(
                     mean_elevation,
@@ -221,23 +232,36 @@ class PotentialSolarRadiation:
 
                 # Account for cast shadows
                 if with_cast_shadows:
-                    cast_shadows = self.calculate_cast_shadows(
-                        dem, masked_dem_data, zenith[j], azimuth[j], xv, yv
+                    cast_shadows = self._cast_shadows(
+                        dem_array,
+                        pixel_size,
+                        masked_dem_data,
+                        zenith[j],
+                        azimuth[j],
+                        xv,
+                        yv,
                     )
                     potential_radiation = potential_radiation * (1 - cast_shadows)
 
-                inter_pot_radiation[j, :, :] = potential_radiation.copy()
-                del potential_radiation
-                if with_cast_shadows:
-                    del cast_shadows
+                day_sum += np.where(
+                    np.isnan(potential_radiation), 0.0, potential_radiation
+                )
 
-            with warnings.catch_warnings():
-                # This function throws a warning for the first slides of nanmean,
-                # it is normal and due to the NaN bands at the sides of the
-                # slope rasters, etc.
-                warnings.filterwarnings(action="ignore", message="Mean of empty slice")
-                daily_radiation[i, :, :] = np.nansum(inter_pot_radiation, axis=0)
-                daily_radiation[i, :, :] /= 24 * steps_per_hour
+            daily_radiation[i, :, :] = day_sum
+            daily_radiation[i, :, :] /= 24 * steps_per_hour
+
+        # The days are independent, and numpy releases the GIL on whole-grid
+        # operations: they are computed in parallel threads. Each day keeps the
+        # same operations in the same order, so the result does not depend on the
+        # number of threads.
+        if n_threads is None:
+            n_threads = _available_cpus()
+        n_threads = max(1, min(int(n_threads), len(day_of_year)))
+        with ThreadPoolExecutor(
+            max_workers=n_threads, thread_name_prefix="hydrobricks-radiation"
+        ) as executor:
+            # Consuming the results raises the exception of a failed day.
+            list(executor.map(compute_day, range(len(day_of_year))))
 
         # Mean annual potential radiation
         mean_annual_radiation = np.full((n_rows, n_cols), np.nan)
@@ -396,6 +420,18 @@ class PotentialSolarRadiation:
         The algorithm is applied to the whole topography before masking the
         areas outside the catchment.
         """
+        dem, pixel_size = PotentialSolarRadiation._dem_array_and_pixel_size(dem_dataset)
+        return PotentialSolarRadiation._cast_shadows(
+            dem, pixel_size, masked_dem, zenith, azimuth, xv, yv
+        )
+
+    @staticmethod
+    def _dem_array_and_pixel_size(
+        dem_dataset: rasterio.Dataset,
+    ) -> tuple[np.ndarray, float]:
+        """
+        Read the DEM and its pixel size, which must be square for the cast shadows.
+        """
         dem = dem_dataset.read(1)
         x_size = abs(dem_dataset.res[0])
         y_size = abs(dem_dataset.res[1])
@@ -408,13 +444,26 @@ class PotentialSolarRadiation:
                 reason="Unequal x and y resolutions",
             )
 
+        return dem, (x_size + y_size) / 2
+
+    @staticmethod
+    def _cast_shadows(
+        dem: np.ndarray,
+        pixel_size: float,
+        masked_dem: np.ndarray,
+        zenith: float,
+        azimuth: float,
+        xv: np.ndarray | None = None,
+        yv: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """
+        The cast shadows of :meth:`calculate_cast_shadows`, from the DEM array (read
+        once by the caller rather than at every sun position).
+        """
         if zenith >= 90:
             cast_shadows = np.ones(dem.shape)
             cast_shadows[np.isnan(masked_dem)] = np.nan
             return cast_shadows
-
-        # Get mean pixel size
-        pixel_size = (x_size + y_size) / 2
 
         # Get the x and y grids for the DEM
         if xv is None or yv is None:
@@ -465,8 +514,8 @@ class PotentialSolarRadiation:
         tilted_dem = dem + tilt_heights  # DEM after tilt of zenith °, azimuthal dir.
 
         # Remapping of the solar rays on another matrix to process them.
-        mapped = np.ones((np.nanmax(ray_ids) + 1, np.max(ref_grid) + 1))
-        mapped = mapped * np.nan  # Mapping of the tilted DEM from solar rays ...
+        # Mapping of the tilted DEM from solar rays ...
+        mapped = np.full((np.nanmax(ray_ids) + 1, np.max(ref_grid) + 1), np.nan)
         mapped[ray_ids, ref_grid] = tilted_dem  # ... to row/columns.
         accumulated = np.fmax.accumulate(mapped, axis=1)
         cast_sh = (accumulated > mapped).astype(float)
@@ -770,14 +819,44 @@ class PotentialSolarRadiation:
         - Original R package: https://github.com/mattols/TopoSol
         """
 
+        return PotentialSolarRadiation._angle_of_incidence_from_terms(
+            zenith,
+            azimuth,
+            PotentialSolarRadiation._incidence_terms(slope, aspect),
+            tolerance,
+        )
+
+    @staticmethod
+    def _incidence_terms(
+        slope: np.ndarray, aspect: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """
+        The terrain terms of the angle of incidence, which do not depend on the sun
+        position: the cosine and sine of the slope, and the aspect [rad] from south.
+        """
+        slope_rad = slope * TO_RAD
+        aspect_rad = (aspect - 180) * TO_RAD
+        return np.cos(slope_rad), np.sin(slope_rad), aspect_rad
+
+    @staticmethod
+    def _angle_of_incidence_from_terms(
+        zenith: float,
+        azimuth: float,
+        terms: tuple[np.ndarray, np.ndarray, np.ndarray],
+        tolerance: float = 10 ** (-6),
+    ) -> np.ndarray:
+        """
+        The angle of incidence of :meth:`_calculate_angle_of_incidence`, from the
+        terrain terms of :meth:`_incidence_terms`.
+        """
+        cos_slope, sin_slope, aspect_rad = terms
+
         # Solar zenith and azimuth on a slope
         zenith_rad = zenith * TO_RAD
-        slope_rad = slope * TO_RAD
         azimuth_rad = azimuth * TO_RAD
-        aspect_rad = (aspect - 180) * TO_RAD
 
-        cosine_term = (np.cos(zenith_rad) * np.cos(slope_rad)) + (
-            np.sin(zenith_rad) * np.sin(slope_rad) * np.cos(azimuth_rad - aspect_rad)
+        cosine_term = (np.cos(zenith_rad) * cos_slope) + (
+            np.sin(zenith_rad) * sin_slope * np.cos(azimuth_rad - aspect_rad)
         )
 
         if np.nanmax(np.abs(cosine_term) - 1) < tolerance:

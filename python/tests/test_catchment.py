@@ -1036,3 +1036,41 @@ def test_extract_soil_properties_feeds_the_prevah_tables():
         assert hydro_units.has("kwper")
         # A uniform conductivity gives no spatial contrast: KWPER is 1 everywhere.
         assert np.all(column("kwper") == pytest.approx(1.0))
+
+
+def test_radiation_does_not_depend_on_the_number_of_threads(tmp_path):
+    xr = pytest.importorskip("xarray")
+    dem_path = FILES_DIR / ".." / "others" / "dem_small_tile.tif"
+    results = []
+    for n_threads in (1, 4):
+        catchment = hb.Catchment()
+        catchment.extract_dem(dem_path)
+        out = tmp_path / f"threads_{n_threads}"
+        out.mkdir()
+        catchment.calculate_daily_potential_radiation(
+            str(out), with_cast_shadows=True, n_threads=n_threads
+        )
+        with xr.open_dataset(out / "daily_potential_radiation.nc") as nc:
+            results.append(nc["radiation"].to_numpy())
+    np.testing.assert_array_equal(results[0], results[1])
+
+
+def test_public_cast_shadows_match_the_internal_computation():
+    import rasterio
+
+    from hydrobricks.preprocessing.potential_solar_radiation import (
+        PotentialSolarRadiation,
+    )
+
+    dem_path = FILES_DIR / ".." / "others" / "dem_small_tile.tif"
+    with rasterio.open(dem_path) as dem:
+        dem_array = dem.read(1).astype(float)
+        for zenith, azimuth in ((60.0, -100.0), (45.0, 10.0), (70.0, 150.0)):
+            public = hb.Catchment.calculate_cast_shadows(
+                dem, dem_array, zenith, azimuth
+            )
+            internal = PotentialSolarRadiation._cast_shadows(
+                dem.read(1), abs(dem.res[0]), dem_array, zenith, azimuth
+            )
+            np.testing.assert_array_equal(public, internal)
+            assert np.nansum(public) > 0  # some shadows at these sun positions

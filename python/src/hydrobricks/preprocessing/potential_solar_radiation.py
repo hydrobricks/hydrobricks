@@ -3,13 +3,14 @@ from __future__ import annotations
 import logging
 import shutil
 import warnings
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
 
-from hydrobricks import caching
+from hydrobricks import _hydrobricks, caching
 from hydrobricks._constants import (
     AIR_MOLAR_MASS,
     ES_ECCENTRICITY,
@@ -68,6 +69,7 @@ class PotentialSolarRadiation:
         with_cast_shadows: bool = True,
         cache_dir: str | Path | None = None,
         n_threads: int | None = None,
+        implementation: str = "auto",
     ) -> None:
         """
         Compute the daily mean potential clear-sky direct solar radiation
@@ -100,6 +102,12 @@ class PotentialSolarRadiation:
         n_threads
             Number of threads computing the days in parallel. Default: None (the
             CPUs available to the process). The result does not depend on it.
+        implementation
+            'cpp' for the compiled kernel, 'python' for the numpy implementation, or
+            'auto' (default) for the compiled kernel when the compiled module offers
+            it and the numpy implementation otherwise. Both follow the same
+            operations: their results differ only in the rounding of the
+            trigonometric functions (around 1e-13 W/m²).
 
         Notes
         -----
@@ -196,12 +204,7 @@ class PotentialSolarRadiation:
         if with_cast_shadows:
             dem_array, pixel_size = self._dem_array_and_pixel_size(dem)
 
-        # Compute each day of the year
-        def compute_day(i: int) -> None:
-            # Print every 10 days
-            if day_of_year[i] % 10 == 0:
-                logger.debug(f"Computing radiation for day {day_of_year[i]}")
-
+        def day_sun_positions(i: int) -> tuple[np.ndarray, np.ndarray]:
             # List of hour angles throughout the day.
             ha_list = np.arange(
                 -ha_limit[i], ha_limit[i] + time_interval, time_interval
@@ -210,6 +213,232 @@ class PotentialSolarRadiation:
             # Compute the zenith and azimuth
             zenith = self.get_solar_zenith(ha_list, lat_rad, solar_declin[i])
             azimuth = self.get_solar_azimuth_to_south(ha_list, lat_rad, solar_declin[i])
+            return zenith, azimuth
+
+        if n_threads is None:
+            n_threads = _available_cpus()
+        n_threads = max(1, min(int(n_threads), len(day_of_year)))
+
+        if self._use_compiled_kernel(implementation):
+            daily_radiation = self._compiled_daily_radiation(
+                day_sun_positions,
+                day_of_year,
+                dem,
+                masked_dem_data,
+                incidence_terms,
+                mean_elevation,
+                atmos_transmissivity,
+                steps_per_hour,
+                with_cast_shadows,
+                n_threads,
+            )
+        else:
+            self._numpy_daily_radiation(
+                daily_radiation,
+                day_sun_positions,
+                day_of_year,
+                dem_array if with_cast_shadows else None,
+                pixel_size if with_cast_shadows else None,
+                masked_dem_data,
+                incidence_terms,
+                mean_elevation,
+                atmos_transmissivity,
+                steps_per_hour,
+                with_cast_shadows,
+                n_threads,
+                xv,
+                yv,
+            )
+
+        # Mean annual potential radiation
+
+        mean_annual_radiation = np.full((n_rows, n_cols), np.nan)
+        mean_annual_radiation[:, :] = np.nanmean(daily_radiation, axis=0)
+        self.upscale_and_save_mean_annual_radiation_rasters(
+            mean_annual_radiation, dem, output_path
+        )
+
+        # Put the mask back on (we need the surrounding topography in the steps before)
+        # And make sure the padding lines are also set to nans and not 0
+        mean_annual_radiation[np.isnan(masked_dem_data)] = np.nan
+        mean_annual_radiation[0, :] = np.nan
+        mean_annual_radiation[-1, :] = np.nan
+        mean_annual_radiation[:, 0] = np.nan
+        mean_annual_radiation[:, -1] = np.nan
+
+        # Save the daily potential radiation to a netcdf file
+        self._save_potential_radiation_netcdf(
+            daily_radiation, dem, masked_dem_data, day_of_year, output_path
+        )
+
+        # If DEM is the downsampled one, close it
+        if dem.res[0] != self.catchment.get_dem_x_resolution():
+            dem.close()
+
+        # Save the produced files to the cache (the downsampled-DEM
+        # intermediates are not part of the payload).
+        if payload_dir is not None:
+            payload_dir.mkdir(parents=True, exist_ok=True)
+            for name in payload_names:
+                shutil.copy2(Path(output_path) / name, payload_dir / name)
+            logger.info(f"Saved potential radiation cache to {payload_dir}")
+
+    @staticmethod
+    def _use_compiled_kernel(implementation: str) -> bool:
+        """
+        Whether to compute the radiation with the compiled kernel.
+        """
+        if implementation not in ("auto", "cpp", "python"):
+            raise ConfigurationError(
+                f"Unknown implementation: {implementation}.",
+                item_name="implementation",
+                item_value=implementation,
+                reason="Expected 'auto', 'cpp' or 'python'",
+            )
+        if implementation == "python":
+            return False
+        available = hasattr(_hydrobricks, "compute_daily_potential_radiation_sums")
+        if implementation == "cpp" and not available:
+            raise ConfigurationError(
+                "The compiled module has no potential radiation kernel: rebuild "
+                "hydrobricks, or use implementation='python'.",
+                item_name="implementation",
+                item_value=implementation,
+                reason="Compiled kernel not available",
+            )
+        if not available:
+            logger.info(
+                "The compiled module has no potential radiation kernel: using the "
+                "Python implementation."
+            )
+        return available
+
+    def _compiled_daily_radiation(
+        self,
+        day_sun_positions: Callable[[int], tuple[np.ndarray, np.ndarray]],
+        day_of_year: np.ndarray,
+        dem: rasterio.Dataset,
+        masked_dem_data: np.ndarray,
+        incidence_terms: tuple[np.ndarray, np.ndarray, np.ndarray],
+        mean_elevation: float,
+        atmos_transmissivity: float,
+        steps_per_hour: int,
+        with_cast_shadows: bool,
+        n_threads: int,
+    ) -> np.ndarray:
+        """
+        The daily potential radiation computed by the compiled kernel.
+
+        The scalar terms of each sun position are computed here, with the same
+        expressions as the numpy implementation; the kernel does the per-cell work.
+        """
+        if with_cast_shadows:
+            dem_array, pixel_size = self._dem_array_and_pixel_size(dem)
+        else:
+            dem_array, pixel_size = dem.read(1), abs(dem.res[0])
+
+        positions = []
+        day_offsets = [0]
+        for i in range(len(day_of_year)):
+            zenith, azimuth = day_sun_positions(i)
+            for j in range(len(zenith)):
+                # No irradiation with the sun below the horizon (the Hock equation
+                # gives 0 from 90° - 1e-10 on).
+                if zenith[j] > 90 - 1e-10:
+                    continue
+                zenith_rad = zenith[j] * TO_RAD
+                octant, angle = self._shadow_ray_geometry(azimuth[j])
+                positions.append(
+                    (
+                        np.cos(zenith_rad),
+                        np.sin(zenith_rad),
+                        azimuth[j] * TO_RAD,
+                        self._hock_radiation_factor(
+                            mean_elevation,
+                            atmos_transmissivity,
+                            day_of_year[i],
+                            zenith[j],
+                        ),
+                        np.tan(zenith[j] * TO_RAD),
+                        angle,
+                        octant,
+                    )
+                )
+            day_offsets.append(len(positions))
+
+        cos_slope, sin_slope, aspect_rad = incidence_terms
+        positions = np.asarray(positions, dtype=float).reshape(-1, 7)
+        day_offsets = np.asarray(day_offsets, dtype=np.int32)
+        n_rows, n_cols = dem_array.shape
+        daily_radiation = np.empty((len(day_of_year), n_rows, n_cols))
+
+        def compute_days(days: range) -> float:
+            # A block of days: the kernel releases the GIL, so the blocks run in
+            # parallel threads. Each day is computed whole by one call, so the result
+            # does not depend on the number of threads.
+            first, last = days.start, days.stop
+            sums, max_excess = _hydrobricks.compute_daily_potential_radiation_sums(
+                dem_array,
+                masked_dem_data,
+                cos_slope,
+                sin_slope,
+                aspect_rad,
+                float(pixel_size),
+                positions[day_offsets[first] : day_offsets[last]],
+                day_offsets[first : last + 1] - day_offsets[first],
+                with_cast_shadows,
+            )
+            daily_radiation[first:last] = sums
+            return max_excess
+
+        # Small blocks balance the load (the days differ in length).
+        n_days = len(day_of_year)
+        block = max(1, min(8, n_days // (4 * n_threads)))
+        blocks = [range(i, min(i + block, n_days)) for i in range(0, n_days, block)]
+        with ThreadPoolExecutor(
+            max_workers=n_threads, thread_name_prefix="hydrobricks-radiation"
+        ) as executor:
+            max_excess = max(executor.map(compute_days, blocks), default=-np.inf)
+
+        if not max_excess < 10 ** (-6):
+            raise ConfigurationError(
+                "Argument of arccos is above or below 1.",
+                item_name="cosine_term",
+                item_value=max_excess + 1,
+                reason="Value outside [-1, 1] range",
+            )
+        daily_radiation /= 24 * steps_per_hour
+        return daily_radiation
+
+    def _numpy_daily_radiation(
+        self,
+        daily_radiation: np.ndarray,
+        day_sun_positions: Callable[[int], tuple[np.ndarray, np.ndarray]],
+        day_of_year: np.ndarray,
+        dem_array: np.ndarray | None,
+        pixel_size: float | None,
+        masked_dem_data: np.ndarray,
+        incidence_terms: tuple[np.ndarray, np.ndarray, np.ndarray],
+        mean_elevation: float,
+        atmos_transmissivity: float,
+        steps_per_hour: int,
+        with_cast_shadows: bool,
+        n_threads: int,
+        xv: np.ndarray,
+        yv: np.ndarray,
+    ) -> None:
+        """
+        Fill the daily potential radiation with the numpy implementation (the
+        fallback of the compiled kernel).
+        """
+        n_rows, n_cols = daily_radiation.shape[1:]
+
+        def compute_day(i: int) -> None:
+            # Print every 10 days
+            if day_of_year[i] % 10 == 0:
+                logger.debug(f"Computing radiation for day {day_of_year[i]}")
+
+            zenith, azimuth = day_sun_positions(i)
 
             # Sum of the potential radiation over the time intervals (a missing
             # value counts as 0, as in a nansum).
@@ -254,46 +483,11 @@ class PotentialSolarRadiation:
         # operations: they are computed in parallel threads. Each day keeps the
         # same operations in the same order, so the result does not depend on the
         # number of threads.
-        if n_threads is None:
-            n_threads = _available_cpus()
-        n_threads = max(1, min(int(n_threads), len(day_of_year)))
         with ThreadPoolExecutor(
             max_workers=n_threads, thread_name_prefix="hydrobricks-radiation"
         ) as executor:
             # Consuming the results raises the exception of a failed day.
             list(executor.map(compute_day, range(len(day_of_year))))
-
-        # Mean annual potential radiation
-        mean_annual_radiation = np.full((n_rows, n_cols), np.nan)
-        mean_annual_radiation[:, :] = np.nanmean(daily_radiation, axis=0)
-        self.upscale_and_save_mean_annual_radiation_rasters(
-            mean_annual_radiation, dem, output_path
-        )
-
-        # Put the mask back on (we need the surrounding topography in the steps before)
-        # And make sure the padding lines are also set to nans and not 0
-        mean_annual_radiation[np.isnan(masked_dem_data)] = np.nan
-        mean_annual_radiation[0, :] = np.nan
-        mean_annual_radiation[-1, :] = np.nan
-        mean_annual_radiation[:, 0] = np.nan
-        mean_annual_radiation[:, -1] = np.nan
-
-        # Save the daily potential radiation to a netcdf file
-        self._save_potential_radiation_netcdf(
-            daily_radiation, dem, masked_dem_data, day_of_year, output_path
-        )
-
-        # If DEM is the downsampled one, close it
-        if dem.res[0] != self.catchment.get_dem_x_resolution():
-            dem.close()
-
-        # Save the produced files to the cache (the downsampled-DEM
-        # intermediates are not part of the payload).
-        if payload_dir is not None:
-            payload_dir.mkdir(parents=True, exist_ok=True)
-            for name in payload_names:
-                shutil.copy2(Path(output_path) / name, payload_dir / name)
-            logger.info(f"Saved potential radiation cache to {payload_dir}")
 
     def load_mean_annual_radiation_raster(
         self, dir_path: str, filename: str = "annual_potential_radiation.tif"
@@ -426,6 +620,28 @@ class PotentialSolarRadiation:
         )
 
     @staticmethod
+    def _shadow_ray_geometry(azimuth: float) -> tuple[int, float]:
+        """
+        The octant of the azimuth (0: NNE to 7: NNW) and the tangent of the angle of
+        the solar rays to the grid in this octant, for the cast shadows.
+        """
+        if azimuth < -135:  # NNE
+            return 0, np.tan(-(azimuth + 90) * TO_RAD)
+        if azimuth < -90:  # ENE
+            return 1, np.tan((azimuth + 180) * TO_RAD)
+        if azimuth < -45:  # ESE
+            return 2, np.tan(-azimuth * TO_RAD)
+        if azimuth < 0:  # SSE
+            return 3, np.tan((90 + azimuth) * TO_RAD)
+        if azimuth < 45:  # SSW
+            return 4, np.tan((90 - azimuth) * TO_RAD)
+        if azimuth < 90:  # WSW
+            return 5, np.tan(azimuth * TO_RAD)
+        if azimuth < 135:  # WNW
+            return 6, np.tan((180 - azimuth) * TO_RAD)
+        return 7, np.tan((azimuth - 90) * TO_RAD)  # NNW
+
+    @staticmethod
     def _dem_array_and_pixel_size(
         dem_dataset: rasterio.Dataset,
     ) -> tuple[np.ndarray, float]:
@@ -470,38 +686,17 @@ class PotentialSolarRadiation:
             xv, yv = np.indices(dem.shape, dtype=np.int32)
 
         # Get the base arrays for the solar ray IDs and the offset distances
-        if azimuth < -135:  # NNE
-            ref_grid = xv
-            base_ray_ids = yv[:, ::-1]
-            angle = np.tan(-(azimuth + 90) * TO_RAD)
-        elif azimuth < -90:  # ENE
-            ref_grid = yv[:, ::-1]
-            base_ray_ids = xv
-            angle = np.tan((azimuth + 180) * TO_RAD)
-        elif azimuth < -45:  # ESE
-            ref_grid = yv[:, ::-1]
-            base_ray_ids = xv[::-1, :]
-            angle = np.tan(-azimuth * TO_RAD)
-        elif azimuth < 0:  # SSE
-            ref_grid = xv[::-1, :]
-            base_ray_ids = yv[:, ::-1]
-            angle = np.tan((90 + azimuth) * TO_RAD)
-        elif azimuth < 45:  # SSW
-            ref_grid = xv[::-1, :]
-            base_ray_ids = yv
-            angle = np.tan((90 - azimuth) * TO_RAD)
-        elif azimuth < 90:  # WSW
-            ref_grid = yv
-            base_ray_ids = xv[::-1, :]
-            angle = np.tan(azimuth * TO_RAD)
-        elif azimuth < 135:  # WNW
-            ref_grid = yv
-            base_ray_ids = xv
-            angle = np.tan((180 - azimuth) * TO_RAD)
-        else:  # NNW
-            ref_grid = xv
-            base_ray_ids = yv
-            angle = np.tan((azimuth - 90) * TO_RAD)
+        octant, angle = PotentialSolarRadiation._shadow_ray_geometry(azimuth)
+        ref_grid, base_ray_ids = (
+            (xv, yv[:, ::-1]),  # NNE
+            (yv[:, ::-1], xv),  # ENE
+            (yv[:, ::-1], xv[::-1, :]),  # ESE
+            (xv[::-1, :], yv[:, ::-1]),  # SSE
+            (xv[::-1, :], yv),  # SSW
+            (yv, xv[::-1, :]),  # WSW
+            (yv, xv),  # WNW
+            (xv, yv),  # NNW
+        )[octant]
 
         # The arrays below are computed in place, on as few temporaries as possible
         # (this runs for every sun position); the arithmetic is unchanged.
@@ -747,6 +942,37 @@ class PotentialSolarRadiation:
         - Original R package: https://github.com/mattols/TopoSol
         """
 
+        # Hock equation (Hock, 1999) to compute the potential
+        # clear-sky direct solar radiation
+        if zenith > 90 - 1e-10:
+            empty_matrix = np.zeros(cos_incidence.shape)
+            # Set border values to nan
+            empty_matrix[0, :] = np.nan
+            empty_matrix[-1, :] = np.nan
+            empty_matrix[:, 0] = np.nan
+            empty_matrix[:, -1] = np.nan
+
+            return empty_matrix
+
+        return (
+            PotentialSolarRadiation._hock_radiation_factor(
+                elevation, atmos_transmissivity, day_of_year, zenith
+            )
+            * cos_incidence
+        )
+
+    @staticmethod
+    def _hock_radiation_factor(
+        elevation: float,
+        atmos_transmissivity: float,
+        day_of_year: int | float,
+        zenith: float,
+    ) -> float:
+        """
+        The potential clear-sky direct solar radiation on a surface normal to the
+        sun rays [W/m²]: the Hock equation without the cosine of the incidence angle
+        (see :meth:`_calculate_radiation_hock_equation`).
+        """
         # True anomaly (the angle subtended at the Sun between the semi major
         # axis line and the current position). It sweeps ~360° over the year,
         # i.e. ~360/365.5 °/day. The ratio was previously inverted (365.5/360),
@@ -766,27 +992,12 @@ class PotentialSolarRadiation:
             1 + (T_LAPSE_RATE / SEA_SURFACE_TEMPERATURE) * (elevation - SEA_HEIGHT)
         ) ** ((-GRAVITY * AIR_MOLAR_MASS) / (R_GAS * T_LAPSE_RATE))
 
-        # Hock equation (Hock, 1999) to compute the potential
-        # clear-sky direct solar radiation
-        if zenith > 90 - 1e-10:
-            empty_matrix = np.zeros(cos_incidence.shape)
-            # Set border values to nan
-            empty_matrix[0, :] = np.nan
-            empty_matrix[-1, :] = np.nan
-            empty_matrix[:, 0] = np.nan
-            empty_matrix[:, -1] = np.nan
-
-            return empty_matrix
-
-        solar_radiation = (
+        return (
             SOLAR_CST
             * ((ES_SM_AXIS / current_se_dist) ** 2)
             * atmos_transmissivity
             ** (local_pressure / (SEA_ATM_PRESSURE * np.cos(zenith * TO_RAD)))
-            * cos_incidence
         )
-
-        return solar_radiation
 
     @staticmethod
     def _calculate_angle_of_incidence(
@@ -891,11 +1102,12 @@ class PotentialSolarRadiation:
             np.sin(zenith_rad) * sin_slope * np.cos(azimuth_rad - aspect_rad)
         )
 
-        if not np.nanmax(np.abs(cosine_term) - 1) < tolerance:
+        max_excess = np.nanmax(np.abs(cosine_term) - 1)
+        if not max_excess < tolerance:
             raise ConfigurationError(
                 "Argument of arccos is above or below 1.",
-                parameter_name="cosine_term",
-                parameter_value=cosine_term,
+                item_name="cosine_term",
+                item_value=max_excess + 1,
                 reason="Value outside [-1, 1] range",
             )
 

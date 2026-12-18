@@ -1038,21 +1038,101 @@ def test_extract_soil_properties_feeds_the_prevah_tables():
         assert np.all(column("kwper") == pytest.approx(1.0))
 
 
-def test_radiation_does_not_depend_on_the_number_of_threads(tmp_path):
+def _small_tile_daily_radiation(out_dir, **kwargs):
     xr = pytest.importorskip("xarray")
-    dem_path = FILES_DIR / ".." / "others" / "dem_small_tile.tif"
-    results = []
-    for n_threads in (1, 4):
-        catchment = hb.Catchment()
-        catchment.extract_dem(dem_path)
-        out = tmp_path / f"threads_{n_threads}"
-        out.mkdir()
-        catchment.calculate_daily_potential_radiation(
-            str(out), with_cast_shadows=True, n_threads=n_threads
+    catchment = hb.Catchment()
+    catchment.extract_dem(FILES_DIR / ".." / "others" / "dem_small_tile.tif")
+    out_dir.mkdir()
+    catchment.calculate_daily_potential_radiation(str(out_dir), **kwargs)
+    with xr.open_dataset(out_dir / "daily_potential_radiation.nc") as nc:
+        return nc["radiation"].to_numpy()
+
+
+@pytest.mark.parametrize("implementation", ["cpp", "python"])
+def test_radiation_does_not_depend_on_the_number_of_threads(tmp_path, implementation):
+    results = [
+        _small_tile_daily_radiation(
+            tmp_path / f"threads_{n_threads}",
+            with_cast_shadows=True,
+            n_threads=n_threads,
+            implementation=implementation,
         )
-        with xr.open_dataset(out / "daily_potential_radiation.nc") as nc:
-            results.append(nc["radiation"].to_numpy())
+        for n_threads in (1, 4)
+    ]
     np.testing.assert_array_equal(results[0], results[1])
+
+
+@pytest.mark.parametrize("with_cast_shadows", [True, False])
+def test_radiation_compiled_kernel_matches_the_python_implementation(
+    tmp_path, with_cast_shadows
+):
+    cpp, python = (
+        _small_tile_daily_radiation(
+            tmp_path / implementation,
+            with_cast_shadows=with_cast_shadows,
+            implementation=implementation,
+        )
+        for implementation in ("cpp", "python")
+    )
+    np.testing.assert_array_equal(np.isnan(cpp), np.isnan(python))
+    # Same operations: only the rounding of the cosine may differ by platform.
+    np.testing.assert_allclose(cpp, python, rtol=0, atol=1e-9)
+    assert np.nansum(python) > 0
+
+
+def test_radiation_falls_back_to_python_without_the_compiled_kernel(
+    tmp_path, monkeypatch
+):
+    from hydrobricks.preprocessing import potential_solar_radiation as module
+
+    reference = _small_tile_daily_radiation(
+        tmp_path / "python", with_cast_shadows=False, implementation="python"
+    )
+    monkeypatch.delattr(module._hydrobricks, "compute_daily_potential_radiation_sums")
+    fallback = _small_tile_daily_radiation(tmp_path / "auto", with_cast_shadows=False)
+    np.testing.assert_array_equal(fallback, reference)
+    with pytest.raises(hb.ConfigurationError, match="no potential radiation kernel"):
+        _small_tile_daily_radiation(
+            tmp_path / "cpp", with_cast_shadows=False, implementation="cpp"
+        )
+
+
+def test_radiation_rejects_an_unknown_implementation(tmp_path):
+    with pytest.raises(hb.ConfigurationError, match="Unknown implementation"):
+        _small_tile_daily_radiation(tmp_path / "out", implementation="fortran")
+
+
+def test_compiled_cast_shadows_match_the_python_ones():
+    import rasterio
+
+    from hydrobricks import _hydrobricks
+    from hydrobricks._constants import TO_RAD
+    from hydrobricks.preprocessing.potential_solar_radiation import (
+        PotentialSolarRadiation,
+    )
+
+    dem_path = FILES_DIR / ".." / "others" / "dem_small_tile.tif"
+    with rasterio.open(dem_path) as dem:
+        dem_array = dem.read(1)
+        pixel_size = abs(dem.res[0])
+    masked = dem_array.copy()
+    masked[:3, :] = np.nan  # Some cells outside the catchment.
+    # Two sun positions in each octant.
+    for azimuth in np.linspace(-170, 170, 16):
+        for zenith in (40.0, 75.0):
+            octant, angle = PotentialSolarRadiation._shadow_ray_geometry(azimuth)
+            compiled = _hydrobricks.compute_cast_shadows(
+                dem_array,
+                masked,
+                float(pixel_size),
+                np.tan(zenith * TO_RAD),
+                angle,
+                octant,
+            )
+            python = PotentialSolarRadiation._cast_shadows(
+                dem_array, pixel_size, masked, zenith, azimuth
+            )
+            np.testing.assert_array_equal(compiled, python, err_msg=f"{azimuth}")
 
 
 def test_public_cast_shadows_match_the_internal_computation():

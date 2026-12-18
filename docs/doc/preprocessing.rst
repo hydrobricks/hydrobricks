@@ -651,6 +651,13 @@ computed once and saved for reuse.
 * ``steps_per_hour`` — number of solar-angle integration steps per hour; default
   ``4``. Higher values improve accuracy at the cost of computation time.
 * ``with_cast_shadows`` — if ``True`` *(default)*, terrain cast shadows are included.
+* ``n_threads`` — number of threads computing the days in parallel; defaults to the
+  CPUs available. The result does not depend on it.
+* ``implementation`` — ``'auto'`` *(default)* uses the compiled kernel, and the
+  Python (numpy) implementation if the compiled module lacks it; ``'cpp'`` and
+  ``'python'`` force one of them. They give the same values, up to the rounding of
+  the cosine function. The compiled kernel is several times faster (a 25 m DEM of
+  about 250,000 cells, with cast shadows: about 25 s instead of 3 min).
 
 On subsequent runs, reload the saved annual mean raster instead of recomputing:
 

@@ -18,9 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Discretization: a warning gives the number of cells and the area left out of the hydro units by fixed limits (`min_`/`max_elevation`, `_slope`, `_radiation`) narrower than the range of the values. They used to be dropped silently.
 - Type stubs of the compiled module (`_hydrobricks.pyi`), for code completion and type checking.
+- Socont preset `low_flows`: a groundwater layer fed by a power-law percolation (`soil_storage_nb: 2`, `percolation_process: percolation:power_law`), with `A` in [50, 1000], `lp` in [0.4, 1] and `k_slow_2` in [0.0005, 0.1]. Paired with a calibration on the mean KGE of q and q^0.2 (`transform: [none, "power(0.2)"]`), it scored a validation KGE of 0.915 on q^0.2 and 0.865 on q^-0.5 on four Swiss catchments, against 0.845 and 0.763 for the default model calibrated on q, for 0.005 less on q.
 
 ### Changed
 
+- Socont `k_slow_1` ranges over [0.001, 1] instead of [0.0001, 1] (except with `preset: original`): below 0.001 1/d, the slow reservoir became a near-closed store that the calibration used to hide water, which cost validation skill on four Swiss catchments.
 - The reservoir response factors, the brick capacities (Socont `A`, HBV `fc`, PREVAH `fc`), the channel width and reference discharge, `reference_swe` and `rho_scale` are now sampled on a log scale in every model, as Socont `k_slow`/`beta` and the GR4J stores already were. Monte Carlo and LHS runs of HBV-96, PREVAH and the Socont `A` therefore draw different sets than before. Lowering a log-scaled minimum to 0 now needs `calibration.scale: {name: linear}`.
 - `ParameterSet` no longer stores its parameters in a pandas DataFrame, which makes looking a parameter up and setting values about 900 times faster (`set_values` of 6 Socont parameters: 12.6 ms to 0.014 ms). `ParameterSet.parameters` is now a read-only DataFrame snapshot, `get_model_parameters()` returns a list of `Parameter` objects and `set_random_values()` a dict.
 - A single alias given as a string (`aliases="dd"`) is one alias; it used to be split into one alias per character.

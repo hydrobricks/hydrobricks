@@ -891,6 +891,27 @@ def test_split_units_connectivity():
     ]
 
 
+def test_split_units_nested_in_another_unit_and_without_cells():
+    if not hb.HAS_SCIPY:
+        return
+    # Unit 2 lies within the bounding box of unit 1, and unit 3 has no cell.
+    nested = np.array(
+        [[1, 1, 1, 1], [1, 2, 0, 1], [1, 0, 2, 1], [0, 0, 0, 1]], dtype=float
+    )
+    splitter = _splitter()
+
+    new_map, origins = splitter._split_discontinuous_units(nested, 3, connectivity=8)
+    assert np.array_equal(new_map, nested)
+    assert origins == [0, 1, 2]
+
+    # With 4-connectivity, the two cells of unit 2 are two patches.
+    new_map, origins = splitter._split_discontinuous_units(nested, 3, connectivity=4)
+    assert np.array_equal(
+        new_map, [[1, 1, 1, 1], [1, 2, 0, 1], [1, 0, 3, 1], [0, 0, 0, 1]]
+    )
+    assert origins == [0, 1, 1, 2]
+
+
 # Unit 3 is a single cell sharing three edges with unit 1 and one with unit 2.
 SMALL_UNIT_MAP = np.array(
     [

@@ -894,14 +894,27 @@ class CatchmentDiscretization:
         origins: list[int] = []
         new_id = 0
 
-        for old_id in range(1, n_units + 1):
-            mask_unit = map_unit_ids == old_id
+        # Work on the bounding box of each unit: the patches, and the order in
+        # which they are labelled, are the same as on the whole grid.
+        boxes = ndimage.find_objects(
+            np.where(map_unit_ids > 0, map_unit_ids, 0).astype(np.int64),
+            max_label=n_units,
+        )
+
+        for old_id, box in zip(range(1, n_units + 1), boxes):
+            if box is None:  # a unit without cells
+                new_id += 1
+                origins.append(old_id - 1)
+                continue
+
+            mask_unit = map_unit_ids[box] == old_id
+            new_map_box = new_map[box]  # a view: assigning to it fills new_map
             labels, n_patches = ndimage.label(mask_unit, structure=structure)
 
             if n_patches <= 1:
                 new_id += 1
                 origins.append(old_id - 1)
-                new_map[mask_unit] = new_id
+                new_map_box[mask_unit] = new_id
                 continue
 
             # Patch sizes in cells (the first bin is the background).
@@ -914,19 +927,19 @@ class CatchmentDiscretization:
                 # without splitting.
                 new_id += 1
                 origins.append(old_id - 1)
-                new_map[mask_unit] = new_id
+                new_map_box[mask_unit] = new_id
                 continue
 
+            # The new id of each patch; the patches below the threshold are merged
+            # into the largest retained patch.
             largest_new_id = new_id + 1
+            patch_ids = np.full(n_patches + 1, largest_new_id, dtype=new_map.dtype)
             for patch in kept:
                 new_id += 1
                 origins.append(old_id - 1)
-                new_map[labels == patch] = new_id
+                patch_ids[patch] = new_id
 
-            # Merge the patches below the threshold into the largest retained patch.
-            if len(kept) < n_patches:
-                too_small = mask_unit & np.isin(labels, kept, invert=True)
-                new_map[too_small] = largest_new_id
+            new_map_box[mask_unit] = patch_ids[labels[mask_unit]]
 
         return new_map, origins
 

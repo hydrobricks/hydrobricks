@@ -133,200 +133,9 @@ class CatchmentConnectivity:
         # Compute the connectivity
         self._sum_contributing_flow_acc(df, flow_acc_tot, flow_dir)
 
-        def remove_connectivity_out(row: pd.Series) -> pd.Series:
-            """
-            Remove connectivity to outside the catchment (key 0).
-
-            Parameters
-            ----------
-            row
-                DataFrame row with connectivity dictionary.
-
-            Returns
-            -------
-            pd.Series
-                Updated row with key 0 removed if present.
-            """
-            connectivity = row["connectivity"]
-            if not connectivity:
-                return row
-
-            # Remove the key 0 if it exists
-            if 0 in connectivity:
-                del connectivity[0]
-
-            return row
-
-        def connect_to_neighbours(row: pd.Series) -> pd.Series:
-            """
-            Connect hydro units without downstream connectivity to neighbors.
-
-            Identifies neighboring hydro units and sets connectivity proportional
-            to the length of the common border.
-
-            Parameters
-            ----------
-            row
-                DataFrame row with connectivity dictionary.
-
-            Returns
-            -------
-            pd.Series
-                Updated row with neighbor connectivity added if needed.
-            """
-            unit_id = row["id"]
-            connectivity = row["connectivity"]
-            if connectivity:
-                return row
-
-            # Identify the neighboring hydro units
-            mask_unit = self.catchment.map_unit_ids == unit_id
-            dilated_mask = ndimage.binary_dilation(mask_unit, iterations=1)
-            neighbor_ids = np.unique(self.catchment.map_unit_ids[dilated_mask])
-            neighbor_ids = neighbor_ids[neighbor_ids != 0]
-            neighbor_ids = neighbor_ids[neighbor_ids != unit_id]
-
-            # Count # of cells for each neighbor and set this value as the connectivity
-            for neighbor_id in neighbor_ids:
-                connectivity[int(neighbor_id)] = np.count_nonzero(
-                    self.catchment.map_unit_ids[dilated_mask] == neighbor_id
-                )
-
-            row["connectivity"] = connectivity
-            return row
-
-        def _normalize_row(connect: dict) -> dict:
-            """
-            Normalize connectivity values to sum to 1.0.
-
-            Parameters
-            ----------
-            connect
-                Connectivity dictionary with values to normalize.
-
-            Returns
-            -------
-            dict
-                Normalized connectivity dictionary.
-            """
-            total_flow = sum(connect.values())
-            for k in connect:
-                connect[k] /= total_flow
-
-            return connect
-
-        def _round_and_normalize_row(connect: dict, precision: int) -> dict:
-            """
-            Round connectivity values to specified precision while maintaining sum of 1.
-
-            Uses floor and redistribution algorithm to ensure normalized values
-            sum to exactly 1.0 after rounding.
-
-            Parameters
-            ----------
-            connect
-                Connectivity dictionary with values to round.
-            precision
-                Number of decimal places to round to.
-
-            Returns
-            -------
-            dict
-                Rounded and normalized connectivity dictionary.
-            """
-            total = sum(connect.values())
-            scaled = {k: v * (10**precision) for k, v in connect.items()}
-            floored = {k: int(v) for k, v in scaled.items()}
-            remainder = {k: v - floored[k] for k, v in scaled.items()}
-
-            # Distribute the remaining difference to the largest remainders
-            diff = int(round(total * (10**precision))) - sum(floored.values())
-            for k in sorted(remainder, key=remainder.get, reverse=True)[:diff]:
-                floored[k] += 1
-
-            # Scale back to the original precision
-            return {k: floored[k] / (10**precision) for k in floored}
-
-        def normalize_connectivity(row: pd.Series, precision: int = 3) -> pd.Series:
-            """
-            Normalize and filter connectivity values for a hydro unit.
-
-            Removes connectivity to areas outside the catchment, normalizes values
-            to sum to 1.0, filters out values less than 1%, and rounds to specified
-            precision.
-
-            Parameters
-            ----------
-            row
-                DataFrame row with connectivity dictionary.
-            precision
-                Number of decimal places for rounding.
-
-            Returns
-            -------
-            pd.Series
-                Updated row with normalized connectivity.
-            """
-            connectivity = row["connectivity"]
-            if not connectivity:
-                return row
-
-            # If the maximum connectivity leaves the catchment, nullify the connectivity
-            max_key = max(connectivity, key=connectivity.get)
-            if max_key == 0 and not force_connectivity:
-                row["connectivity"] = {}
-                return row
-
-            # Remove the key 0 if it exists
-            if 0 in connectivity:
-                del connectivity[0]
-
-            # Normalize the connectivity within the catchment
-            if sum(connectivity.values()) == 0:
-                return row
-            connectivity = _normalize_row(connectivity)
-
-            # Remove connectivity if it is less than 0.01 (1% of the total flow)
-            connectivity = {k: v for k, v in connectivity.items() if v >= 0.01}
-            connectivity = _normalize_row(connectivity)
-
-            # Round the connectivity values
-            connectivity = _round_and_normalize_row(connectivity, precision)
-
-            row["connectivity"] = connectivity
-            return row
-
-        def keep_highest_connectivity(row: pd.Series) -> pd.Series:
-            """
-            Keep only the highest connectivity value for a hydro unit.
-
-            Removes connectivity to areas outside the catchment, then keeps only
-            the single downstream unit with the highest connectivity value.
-
-            Parameters
-            ----------
-            row
-                DataFrame row with connectivity dictionary.
-
-            Returns
-            -------
-            pd.Series
-                Updated row with only highest connectivity kept.
-            """
-            connectivity = row["connectivity"]
-            if not connectivity:
-                return row
-
-            # If the maximum connectivity leaves the catchment, nullify the connectivity
-            max_key = max(connectivity, key=connectivity.get)
-            if max_key == 0 and not force_connectivity:
-                row["connectivity"] = {}
-                return row
-
-            # Keep only the highest connectivity
-            connectivity = {max_key: 1.0}
-            row["connectivity"] = connectivity
-            return row
+        # The connectivity dicts of the units, processed one by one (a plain loop:
+        # pandas row-wise apply was much slower than the work itself).
+        connectivity = list(df["connectivity"])
 
         if force_connectivity:
             if not HAS_SCIPY:
@@ -337,13 +146,23 @@ class CatchmentConnectivity:
                     operation="CatchmentConnectivity.calculate",
                     install_command="pip install scipy",
                 )
-            df = df.apply(remove_connectivity_out, axis=1)
-            df = df.apply(connect_to_neighbours, axis=1)
+            # Remove the connectivity to outside the catchment (key 0), and connect
+            # the units left without a downstream unit to their neighbours.
+            for unit_id, connect in zip(df["id"], connectivity):
+                connect.pop(0, None)
+                if not connect:
+                    self._connect_to_neighbours(unit_id, connect)
 
         if mode == "multiple":
-            df = df.apply(normalize_connectivity, axis=1, args=(precision,))
+            connectivity = [
+                _normalize_connectivity(connect, precision, force_connectivity)
+                for connect in connectivity
+            ]
         elif mode == "single":
-            df = df.apply(keep_highest_connectivity, axis=1)
+            connectivity = [
+                _keep_highest_connectivity(connect, force_connectivity)
+                for connect in connectivity
+            ]
         else:
             raise ConfigurationError(
                 "Unknown mode for connectivity calculation."
@@ -353,12 +172,41 @@ class CatchmentConnectivity:
                 reason="Invalid mode value",
             )
 
+        df["connectivity"] = pd.Series(connectivity, index=df.index, dtype=object)
+
         # Add the connectivity to the hydro units
         self.catchment.hydro_units.add_property(
             "connectivity", df["connectivity"].to_numpy(), "-"
         )
 
         return df
+
+    def _connect_to_neighbours(self, unit_id: int, connect: dict) -> None:
+        """
+        Connect a hydro unit without downstream connectivity to its neighbours.
+
+        The connectivity to each neighbouring hydro unit is the number of its
+        cells along the border (in the one-cell dilation of the unit).
+
+        Parameters
+        ----------
+        unit_id
+            The hydro unit id.
+        connect
+            The (empty) connectivity dictionary of the unit, filled in place.
+        """
+        unit_map = self.catchment.map_unit_ids
+        mask_unit = unit_map == unit_id
+        dilated_mask = ndimage.binary_dilation(mask_unit, iterations=1)
+        neighbor_ids = np.unique(unit_map[dilated_mask])
+        neighbor_ids = neighbor_ids[neighbor_ids != 0]
+        neighbor_ids = neighbor_ids[neighbor_ids != unit_id]
+
+        # Count # of cells for each neighbor and set this value as the connectivity
+        for neighbor_id in neighbor_ids:
+            connect[int(neighbor_id)] = np.count_nonzero(
+                unit_map[dilated_mask] == neighbor_id
+            )
 
     def _sum_contributing_flow_acc(
         self, df: pd.DataFrame, flow_acc: np.ndarray, flow_dir: np.ndarray
@@ -429,6 +277,137 @@ class CatchmentConnectivity:
             connect = connect_by_id[int(pairs[k, 0])]
             unit_id_next = int(pairs[k, 1])
             connect[unit_id_next] = connect.get(unit_id_next, 0) + float(sums[k])
+
+
+def _normalize_row(connect: dict) -> dict:
+    """
+    Normalize connectivity values to sum to 1.0 (in place).
+
+    Parameters
+    ----------
+    connect
+        Connectivity dictionary with values to normalize.
+
+    Returns
+    -------
+    dict
+        The normalized connectivity dictionary.
+    """
+    total_flow = sum(connect.values())
+    for k in connect:
+        connect[k] /= total_flow
+
+    return connect
+
+
+def _round_and_normalize_row(connect: dict, precision: int) -> dict:
+    """
+    Round connectivity values to specified precision while maintaining sum of 1.
+
+    Uses floor and redistribution algorithm to ensure normalized values
+    sum to exactly 1.0 after rounding.
+
+    Parameters
+    ----------
+    connect
+        Connectivity dictionary with values to round.
+    precision
+        Number of decimal places to round to.
+
+    Returns
+    -------
+    dict
+        Rounded and normalized connectivity dictionary.
+    """
+    total = sum(connect.values())
+    scaled = {k: v * (10**precision) for k, v in connect.items()}
+    floored = {k: int(v) for k, v in scaled.items()}
+    remainder = {k: v - floored[k] for k, v in scaled.items()}
+
+    # Distribute the remaining difference to the largest remainders
+    diff = int(round(total * (10**precision))) - sum(floored.values())
+    for k in sorted(remainder, key=remainder.get, reverse=True)[:diff]:
+        floored[k] += 1
+
+    # Scale back to the original precision
+    return {k: floored[k] / (10**precision) for k in floored}
+
+
+def _normalize_connectivity(
+    connect: dict, precision: int, force_connectivity: bool
+) -> dict:
+    """
+    Normalize and filter the connectivity values of a hydro unit.
+
+    Removes connectivity to areas outside the catchment, normalizes values
+    to sum to 1.0, filters out values less than 1%, and rounds to specified
+    precision.
+
+    Parameters
+    ----------
+    connect
+        Connectivity dictionary of the unit (modified in place).
+    precision
+        Number of decimal places for rounding.
+    force_connectivity
+        If False, a unit whose largest outflow leaves the catchment gets no
+        connectivity.
+
+    Returns
+    -------
+    dict
+        The normalized connectivity.
+    """
+    if not connect:
+        return connect
+
+    # If the maximum connectivity leaves the catchment, nullify the connectivity
+    max_key = max(connect, key=connect.get)
+    if max_key == 0 and not force_connectivity:
+        return {}
+
+    # Remove the key 0 if it exists
+    connect.pop(0, None)
+
+    # Normalize the connectivity within the catchment
+    if sum(connect.values()) == 0:
+        return connect
+    connect = _normalize_row(connect)
+
+    # Remove connectivity if it is less than 0.01 (1% of the total flow)
+    connect = {k: v for k, v in connect.items() if v >= 0.01}
+    connect = _normalize_row(connect)
+
+    # Round the connectivity values
+    return _round_and_normalize_row(connect, precision)
+
+
+def _keep_highest_connectivity(connect: dict, force_connectivity: bool) -> dict:
+    """
+    Keep only the highest connectivity value of a hydro unit.
+
+    Parameters
+    ----------
+    connect
+        Connectivity dictionary of the unit.
+    force_connectivity
+        If False, a unit whose largest outflow leaves the catchment gets no
+        connectivity.
+
+    Returns
+    -------
+    dict
+        The connectivity to the main downstream unit only.
+    """
+    if not connect:
+        return connect
+
+    # If the maximum connectivity leaves the catchment, nullify the connectivity
+    max_key = max(connect, key=connect.get)
+    if max_key == 0 and not force_connectivity:
+        return {}
+
+    return {max_key: 1.0}
 
 
 # D8 flow direction codes (sorted) and the (row, col) offsets they point to

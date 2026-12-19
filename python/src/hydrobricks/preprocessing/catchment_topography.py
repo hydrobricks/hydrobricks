@@ -289,7 +289,8 @@ class CatchmentTopography:
         Parameters
         ----------
         mask_unit
-            Boolean mask array identifying the cells of the hydro unit.
+            Boolean mask array, or (rows, cols) indices, of the cells of the
+            hydro unit.
 
         Returns
         -------
@@ -320,7 +321,8 @@ class CatchmentTopography:
         Parameters
         ----------
         mask_unit
-            Boolean mask array identifying the cells of the hydro unit.
+            Boolean mask array, or (rows, cols) indices, of the cells of the
+            hydro unit.
 
         Returns
         -------
@@ -336,7 +338,8 @@ class CatchmentTopography:
         Parameters
         ----------
         mask_unit
-            Boolean mask array identifying the cells of the hydro unit.
+            Boolean mask array, or (rows, cols) indices, of the cells of the
+            hydro unit.
 
         Returns
         -------
@@ -352,7 +355,8 @@ class CatchmentTopography:
         Parameters
         ----------
         mask_unit
-            Boolean mask array identifying the cells of the hydro unit.
+            Boolean mask array, or (rows, cols) indices, of the cells of the
+            hydro unit.
 
         Returns
         -------
@@ -368,7 +372,8 @@ class CatchmentTopography:
         Parameters
         ----------
         mask_unit
-            Boolean mask array identifying the cells of the hydro unit.
+            Boolean mask array, or (rows, cols) indices, of the cells of the
+            hydro unit.
 
         Returns
         -------

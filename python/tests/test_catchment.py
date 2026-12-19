@@ -647,6 +647,33 @@ def test_units_mean_lat_lon_match_the_per_unit_values():
     np.testing.assert_array_equal(lon, [value[1] for value in expected])
 
 
+def test_unit_attributes_match_the_values_of_a_mask_per_unit():
+    catchment = _discretize_sitter()
+    for name in ("elevation", "elevation_min", "elevation_max"):
+        catchment.hydro_units.remove_property(name)
+    catchment.get_hydro_units_attributes()
+
+    topography = catchment.topography
+    cell_area = catchment.dem.res[0] * catchment.dem.res[1]
+    extractors = {
+        "area": lambda mask: round(np.count_nonzero(mask) * cell_area, 2),
+        "elevation": topography.extract_unit_mean_elevation,
+        "elevation_min": topography.extract_unit_min_elevation,
+        "elevation_max": topography.extract_unit_max_elevation,
+        "elevation_mean": topography.extract_unit_mean_elevation,
+        "slope": topography.extract_unit_mean_slope,
+        "aspect": topography.extract_unit_mean_aspect,
+    }
+    masks = [
+        catchment.map_unit_ids == unit_id for unit_id in catchment.hydro_units.get("id")
+    ]
+    for name, extract in extractors.items():
+        expected = [extract(mask) for mask in masks]
+        np.testing.assert_array_equal(
+            catchment.hydro_units.get(name), expected, err_msg=name
+        )
+
+
 def _discretize_sitter(**kwargs) -> "hb.Catchment":
     """Discretize the Sitter catchment by elevation and aspect (87 units)."""
     catchment = hb.Catchment(SITTER_OUTLINE)

@@ -33,7 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The compiled module is built with pybind11 3.1.0 (was 3.0.1).
 - C++ core: `processes/Process.h` is now `ProcessBase.h` (the class is still `Process`). As the core source folders are include directories, it stood for the system `<process.h>` on Windows (case-insensitive file names), which broke `<thread>`.
 - Faster forcing preparation, with identical values: the station data are spatialized for all hydro units at once (monthly gradients on 2000 units and 40 years: 50 s to 0.3 s), and the PET no longer spends most of its time in pyet's day-of-year computation, which formats every date as text (Hamon on the same units: 433 s to 15 s).
-- Faster hydro unit connectivity, with identical results: the flow accumulation of all hydro units is computed in a single pass instead of one pysheds run per unit, and the flows between units are summed without a loop over the cells. Its time no longer grows with the number of units (Verzasca, 1300 units: 93 s to 4 s). The mean latitude and longitude of the hydro units are also computed at once (11,000 units: 66 s to 1 s).
+- Faster hydro unit connectivity, with identical results: the flow accumulation of all hydro units is computed in a single pass instead of one pysheds run per unit, and the flows between units are summed without a loop over the cells. Its time no longer grows with the number of units (Verzasca, 1300 units: 93 s to 4 s). The hydro unit attributes (area, elevations, slope, aspect, latitude and longitude) are also computed from the cells of each unit instead of a mask of the whole grid, with identical values (Emme, 21,000 units: 330 s to 6 s).
 
 ### Fixed
 

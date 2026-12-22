@@ -38,6 +38,8 @@ class Unit(StrEnum):
     FRAC = auto()  # [fraction]
     MJ_M2_D = auto()  # [MJ m-2 d-1]
     W_M2 = auto()  # [W m-2]
+    J_M2 = auto()  # [J m-2]
+    MJ_M2 = auto()  # [MJ m-2]
     KPA = auto()  # [kPa]
     HPA = auto()  # [hPa]
     PA = auto()  # [Pa]
@@ -166,6 +168,10 @@ _UNIT_ALIASES: dict[str, Unit] = {
     "W/m^2": Unit.W_M2,
     "W/m**2": Unit.W_M2,
     "Watt per square meter": Unit.W_M2,
+    "J m-2": Unit.J_M2,
+    "J/m2": Unit.J_M2,
+    "MJ m-2": Unit.MJ_M2,
+    "MJ/m2": Unit.MJ_M2,
     "kPa": Unit.KPA,
     "kilopascal": Unit.KPA,
     "kilopascals": Unit.KPA,
@@ -464,6 +470,9 @@ _LINEAR_UNITS: dict[Unit, tuple[str, int]] = {
     # Energy flux, in J m-2 d-1
     Unit.W_M2: ("energy_flux", 86_400),
     Unit.MJ_M2_D: ("energy_flux", 1_000_000),
+    # Energy per area, in J m-2
+    Unit.J_M2: ("energy", 1),
+    Unit.MJ_M2: ("energy", 1_000_000),
 }
 
 

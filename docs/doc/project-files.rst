@@ -79,10 +79,11 @@ An annotated example
      file: meteo.csv
      time: {column: date, format: "%d/%m/%Y"}
      columns:
-       precipitation: precip(mm/day)
+       precipitation: precip(mm/day)   # unit read from the name, converted
        temperature: temp(C)
        # pet: pet(mm/day)      # provide a PET column, or set forcing.pet below
-     ref_elevation: 1253       # station elevation, for the gradients [m]
+     # units: {temperature: K} # overrides the units of the column names
+     ref_elevation: 1253      # station elevation, for the gradients [m]
      temperature:
        gradient: -0.6          # additive lapse rate per 100 m [°C]
      precipitation:
@@ -471,6 +472,10 @@ A variable that repeats every year is given by ``day_of_year`` instead of ``time
 and is expanded onto the dates of the dated variables. Those are loaded first
 whatever the order in the file, so a climatology can be declared anywhere in the
 section.
+
+A file in another unit than the model's declares it with ``unit`` (e.g. ``unit: K``
+or ``unit: MJ m-2 d-1``), and the values are converted (see
+:ref:`forcing-units`).
 
 
 .. _project-files-radiation:

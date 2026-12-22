@@ -16,9 +16,11 @@ The units themselves (their spellings and conversions) are those of
 model reads for each variable, the amount per time step that a rate (mm d-1,
 kg m-2 s-1) becomes, and the plausibility checks.
 
-The radiation variables are left out: 'solar_radiation' carries the potential
-radiation in W m-2 for the melt models but is passed to pyet as MJ m-2 d-1 for the PET
-methods, so it has no single model unit to convert to or check against.
+The radiation is in W m-2 (a mean over the time step): the unit of the potential
+radiation the melt models use, computed by
+:class:`~hydrobricks.preprocessing.PotentialSolarRadiation`. It is converted to the
+MJ m-2 d-1 of pyet only when the PET is computed. A radiation given per step (ERA5
+'ssrd' in J m-2) is divided by the length of the step.
 
 The variables are named by their :class:`~hydrobricks.forcing.Forcing.Variable` values
 ('t', 'p', ...), so this module does not import the Forcing class.
@@ -27,6 +29,7 @@ The variables are named by their :class:`~hydrobricks.forcing.Forcing.Variable` 
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
 import numpy as np
@@ -52,10 +55,20 @@ _MODEL_UNIT: dict[str, Unit] = {
     "wind": Unit.M_S,
     "pressure": Unit.KPA,
     "sd": Unit.H,
+    "r_net": Unit.W_M2,
+    "r_solar": Unit.W_M2,
 }
 
-# The water amounts, which a rate can be given for.
-_AMOUNT_PER_STEP = {"p", "pet"}
+# Variables a source can also give in the other form, per time step or per second:
+# the dimension of that form, the unit the values are converted to first, and
+# whether the step length then multiplies (a rate to an amount) or divides them (an
+# amount to a rate).
+_PER_STEP_FORM: dict[str, tuple[str, Unit, str]] = {
+    "p": ("speed", Unit.MM_S, "multiply"),  # mm d-1, kg m-2 s-1 -> mm per step
+    "pet": ("speed", Unit.MM_S, "multiply"),
+    "r_net": ("energy", Unit.J_M2, "divide"),  # J m-2 per step -> W m-2
+    "r_solar": ("energy", Unit.J_M2, "divide"),
+}
 
 # The model units as written in the messages.
 _UNIT_LABEL: dict[Unit, str] = {
@@ -65,7 +78,21 @@ _UNIT_LABEL: dict[Unit, str] = {
     Unit.M_S: "m s-1",
     Unit.KPA: "kPa",
     Unit.H: "h",
+    Unit.W_M2: "W m-2",
 }
+
+
+_COLUMN_UNIT = re.compile(r"[\(\[]\s*([^\(\)\[\]]+?)\s*[\)\]]\s*$")
+
+
+def unit_from_column_name(name: str) -> str | None:
+    """
+    The unit written at the end of a column name, in brackets or parentheses.
+
+    'precip(mm/day)' gives 'mm/day', 'T [°C]' gives '°C', 'temperature' gives None.
+    """
+    match = _COLUMN_UNIT.search(str(name))
+    return None if match is None else match.group(1)
 
 
 def model_unit(variable: str) -> str | None:
@@ -100,19 +127,22 @@ class UnitConversion:
         self.variable = str(variable)
         self._source = source_unit
         self._target = _MODEL_UNIT.get(self.variable)
-        # A rate of water (e.g. mm d-1) is converted to mm s-1, then multiplied by
-        # the length of the step.
-        self._is_rate = (
-            source_unit is not None
-            and self.variable in _AMOUNT_PER_STEP
-            and unit_dimension(source_unit) == "speed"
+        # The other form (a rate of water, an amount of energy per step): converted
+        # to a unit per second or per step, then scaled by the length of the step.
+        per_step = _PER_STEP_FORM.get(self.variable)
+        self._per_step = (
+            per_step
+            if source_unit is not None
+            and per_step is not None
+            and unit_dimension(source_unit) == per_step[0]
+            else None
         )
 
     @property
     def is_identity(self) -> bool:
         """True when the values are used as they are."""
         return self._source is None or (
-            not self._is_rate and self._source == self._target
+            self._per_step is None and self._source == self._target
         )
 
     def apply(self, values: Any, step_seconds: float | None) -> Any:
@@ -124,26 +154,31 @@ class UnitConversion:
         values
             The values in the source unit (a number, array, DataFrame or DataArray).
         step_seconds
-            Length of the time step [s]; only used (and then required) for a rate.
+            Length of the time step [s]; only used (and then required) for a rate of
+            water or an amount of energy per step.
 
         Raises
         ------
         ForcingError
-            If the unit is a rate and the time step is unknown.
+            If the length of the time step is needed and unknown.
         """
         if self.is_identity:
             return values
-        if not self._is_rate:
+        if self._per_step is None:
             return convert_unit(values, self._source, self._target)
         if step_seconds is None or step_seconds <= 0:
             raise ForcingError(
-                f"The '{self.variable}' data are a rate ({self.unit}): the length of "
-                f"the time step is needed to convert them to "
+                f"The '{self.variable}' data are in {self.unit}: the length of the "
+                f"time step is needed to convert them to "
                 f"{model_unit(self.variable)}, but it could not be determined from "
                 f"the time axis.",
                 variable=self.variable,
             )
-        return convert_unit(values, self._source, Unit.MM_S) * step_seconds
+        _, via, operation = self._per_step
+        values = convert_unit(values, self._source, via)
+        if operation == "multiply":
+            return values * step_seconds
+        return values / step_seconds
 
     def describe(self, step_seconds: float | None) -> str:
         """Short description of the conversion, for the logs."""
@@ -201,8 +236,8 @@ def resolve_unit(
         return UnitConversion(None, variable)
 
     accepted = {unit_dimension(target)}
-    if str(variable) in _AMOUNT_PER_STEP:
-        accepted.add("speed")  # a rate, turned into the amount of one step
+    if str(variable) in _PER_STEP_FORM:
+        accepted.add(_PER_STEP_FORM[str(variable)][0])
     if source_unit is None or unit_dimension(source_unit) not in accepted:
         message = (
             f"The unit '{unit}' of {source} is not recognized for the variable "
@@ -231,6 +266,7 @@ def check_plausible(
     The bounds are wide: they do not judge the data, they catch values that are in
     another unit (K for °C, m or kg m-2 s-1 for mm, a fraction for %, Pa or hPa for
     kPa) or that hold missing-value codes (-9999). Non-finite values are ignored.
+    Implausible radiation is only a warning (see ``fail`` below).
 
     Parameters
     ----------
@@ -259,6 +295,7 @@ def check_plausible(
         Unit.M_S: "speed",
         Unit.KPA: "pressure",
         Unit.H: "duration",
+        Unit.W_M2: "radiation",
     }[target_unit]
 
     try:
@@ -277,12 +314,23 @@ def check_plausible(
     target = _UNIT_LABEL[target_unit]
 
     def fail(problem: str, hint: str) -> None:
-        raise ForcingError(
+        message = (
             f"The '{variable}' data from {source} {problem} (min {v_min:.4g}, mean "
             f"{v_mean:.4g}, max {v_max:.4g}), which is not plausible in {target}. "
-            f"{hint}",
-            variable=str(variable),
+            f"{hint}"
         )
+        if quantity == "radiation":
+            # Only a warning: the melt models multiply the radiation by a
+            # coefficient, so a dataset may come in its own unit along with the
+            # coefficient calibrated for it (the PREVAH potential radiation). Only
+            # the PET methods need W m-2.
+            logger.warning(
+                f"{message} This is fine for the melt models if the radiation "
+                f"coefficient was calibrated for these values, but the PET methods "
+                f"need W m-2."
+            )
+            return
+        raise ForcingError(message, variable=str(variable))
 
     fill_hint = (
         "Check for missing-value codes (e.g. -9999) that should be NaN, and for "
@@ -344,6 +392,21 @@ def check_plausible(
             )
         if v_min < 20 or v_max > 120:
             fail("fall outside [20, 120]", fill_hint)
+
+    elif quantity == "radiation":
+        # Means over the step: the solar radiation peaks around 1000-1400 W m-2
+        # at noon, and averages a few hundred W m-2 over a summer day.
+        lowest, highest = (-1, 1500) if variable == "r_solar" else (-500, 1500)
+        if v_min < lowest or v_max > highest:
+            fail(f"fall outside [{lowest}, {highest}]", fill_hint)
+        min_peak = 50 if variable == "r_solar" else 30
+        if span_days is not None and span_days >= 365 and 0 < v_max < min_peak:
+            fail(
+                f"never exceed {min_peak} W m-2 over {span_days / 365.25:.1f} years",
+                "They look like radiation in MJ m-2 d-1: convert them to W m-2 "
+                "(x 11.574), or, for a netCDF file, set its 'units' attribute (or "
+                "pass unit='MJ m-2 d-1').",
+            )
 
     elif quantity == "duration":
         if v_min < -0.01 or v_max > 24:

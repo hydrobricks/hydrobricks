@@ -185,14 +185,22 @@ relative_humidity (and min/max)                     %
 wind_speed                                          m s\ :sup:`-1`
 pressure                                            kPa
 sunshine_duration                                   h
+solar_radiation, net_radiation                      W m\ :sup:`-2`
 ==================================================  ===================
+
+The radiation is a mean over the time step, in the unit of the potential
+radiation used by the melt models (see :ref:`potential-solar-radiation`). It is
+converted to MJ m\ :sup:`-2` d\ :sup:`-1` only when it is handed to the PET
+methods.
 
 Gridded data are converted to these units from the ``units`` attribute of the
 netCDF variable, following the CF conventions. ERA5 temperatures in ``K`` lose
 273.15, precipitation in ``m`` is multiplied by 1000, and a flux in
 ``kg m-2 s-1`` (CORDEX, CMIP) or a rate in ``mm/d`` or ``mm/h`` is multiplied by
 the length of the time step. Relative humidity as a fraction (``1``), wind speed
-in ``km/h`` and pressure in ``Pa`` or ``hPa`` are converted too. Data whose file
+in ``km/h``, pressure in ``Pa`` or ``hPa`` and radiation in
+``MJ m-2 d-1`` are converted too. Radiation given as an amount per step (ERA5
+``ssrd`` in ``J m-2``) is divided by the length of the step. Data whose file
 declares no unit are used as they are. If a file declares no unit or a wrong
 one, give the unit yourself:
 
@@ -206,8 +214,22 @@ one, give the unit yourself:
       unit='K',
    )
 
-An unknown unit read from the file is reported as a warning and the values are
-used unchanged. An unknown unit given as ``unit`` is an error.
+Station CSV files declare their units at the end of the column names, in
+parentheses or brackets: ``precip(mm/day)``, ``temp(C)``, ``T [K]``. A column
+named without a unit is used as it is. The ``units`` argument of
+``load_station_data_from_csv`` overrides the names
+(``units={'temperature': 'K'}``), and ``load_spatialized_data_from_csv`` takes a
+``unit`` for the whole file.
+
+.. note::
+
+   A precipitation column named ``precip(mm/day)`` in an hourly file is now
+   divided by 24. If such a file actually holds the amount of each hour, rename
+   the column (``precip(mm)``) or pass ``units={'precipitation': 'mm'}``.
+
+An unknown unit read from a file or a column name is reported as a warning and the
+values are used unchanged. An unknown unit given as ``unit`` or ``units`` is an
+error.
 
 Whatever their source (station CSV, gridded or already spatialized), the values
 are then checked for plausibility in the model unit. This catches data in another
@@ -218,9 +240,11 @@ metres or a flux. An implausible variable stops the run with an error saying wha
 is likely wrong. The bounds are wide: they reject impossible values, not unusual
 ones.
 
-The radiation variables are neither converted nor checked:
-``solar_radiation`` holds the potential radiation in W m\ :sup:`-2` for the
-melt models, but the PET methods read it in MJ m\ :sup:`-2` d\ :sup:`-1`.
+Radiation outside the W m\ :sup:`-2` bounds (or never exceeding 50 over a year,
+which looks like MJ m\ :sup:`-2` d\ :sup:`-1`) is only a warning. The melt
+models multiply the radiation by a coefficient, so a dataset can come in its own
+unit together with the coefficient calibrated for it, as the PREVAH potential
+radiation does. The PET methods, however, need W m\ :sup:`-2`.
 
 
 .. _spatialized-forcing:

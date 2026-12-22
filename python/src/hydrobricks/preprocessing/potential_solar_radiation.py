@@ -1154,6 +1154,8 @@ class PotentialSolarRadiation:
             dims=["day_of_year", "y", "x"],
             coords={"x": xs, "y": ys, "day_of_year": day_of_year},
         )
+        ds.attrs["units"] = "W m-2"
+        ds.attrs["long_name"] = "daily mean potential clear-sky direct radiation"
 
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", category=UserWarning)  # pyproj

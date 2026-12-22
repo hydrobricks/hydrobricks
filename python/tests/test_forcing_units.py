@@ -12,7 +12,11 @@ import pytest
 
 import hydrobricks as hb
 from hydrobricks._exceptions import DataError, ForcingError
-from hydrobricks._forcing_units import check_plausible, resolve_unit
+from hydrobricks._forcing_units import (
+    check_plausible,
+    resolve_unit,
+    unit_from_column_name,
+)
 from hydrobricks._units import Unit, convert_unit, get_unit_enum
 
 CATCHMENT_DIR = Path(
@@ -68,8 +72,11 @@ needs_gridded_packages = pytest.mark.skipif(
         # No unit declared: used as it is
         (None, "t", DAY, (1.0, 0.0)),
         ("", "p", DAY, (1.0, 0.0)),
-        # Variables without a model unit here (radiation): never converted
+        # Radiation, to W m-2 (a mean over the step)
         ("W m-2", "r_solar", DAY, (1.0, 0.0)),
+        ("MJ m-2 d-1", "r_solar", HOUR, (1e6 / 86400, 0.0)),
+        ("J m-2", "r_solar", HOUR, (1.0 / 3600, 0.0)),  # ERA5 'ssrd'
+        ("MJ m-2", "r_net", DAY, (1e6 / 86400, 0.0)),
     ],
 )
 def test_unit_conversion_factors(unit, variable, step, expected):
@@ -188,8 +195,31 @@ def test_plausible_values_pass():
     check_plausible("wind", np.full(n, 3.0), 1.0, "test")
     check_plausible("pressure", np.full(n, 85.0), 1.0, "test")
     check_plausible("sd", np.clip(_seasonal(n, 5, 5), 0, None), 1.0, "test")
-    # Radiation is not checked, whatever its values.
-    check_plausible("r_solar", np.full(n, 300.0), 1.0, "test")
+    check_plausible("r_solar", np.clip(_seasonal(n, 150, 120), 0, None), 1.0, "test")
+    # The net radiation is negative in winter.
+    check_plausible("r_net", _seasonal(n, 60, 90), 1.0, "test")
+
+
+def test_plausible_radiation_in_another_unit_only_warns(caplog):
+    # The melt models can take radiation in any unit, with a coefficient calibrated
+    # for it, so implausible radiation is a warning, not an error.
+    values = np.clip(_seasonal(2 * 365, 13, 10), 0, None)  # MJ m-2 d-1
+    with caplog.at_level(logging.WARNING):
+        check_plausible("r_solar", values, 1.0, "test")
+    assert "MJ m-2 d-1" in caplog.text
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        check_plausible("r_solar", np.full(365, 6000.0), 1.0, "test")  # Wh m-2 d-1
+    assert "outside" in caplog.text
+
+
+def test_potential_radiation_file_is_plausible():
+    import xarray as xr
+
+    path = CATCHMENT_DIR / ".." / "ch_rhone_gletsch" / "daily_potential_radiation.nc"
+    with xr.open_dataset(path) as ds:
+        values = ds["radiation"].values
+    check_plausible("r_solar", values, 1.0, "potential radiation")
 
 
 def test_plausible_temperature_in_kelvin_raises():
@@ -265,6 +295,122 @@ def test_station_data_in_kelvin_raises(tmp_path):
             time_format="%d/%m/%Y",
             content={"temperature": "temp(C)"},
         )
+
+
+@pytest.mark.parametrize(
+    "name, expected",
+    [
+        ("precip(mm/day)", "mm/day"),
+        ("temp(C)", "C"),
+        ("T [°C]", "°C"),
+        ("rs (W m-2)", "W m-2"),
+        ("temperature", None),
+        ("pet_sim", None),
+    ],
+)
+def test_unit_from_column_name(name, expected):
+    assert unit_from_column_name(name) == expected
+
+
+def _station_forcing(path: Path, content: dict, **kwargs) -> hb.Forcing:
+    forcing = hb.Forcing(_hydro_units())
+    forcing.load_station_data_from_csv(
+        path, column_time="date", time_format="%d/%m/%Y", content=content, **kwargs
+    )
+    return forcing
+
+
+def _station_values(forcing: hb.Forcing, variable: str) -> np.ndarray:
+    name = forcing.get_variable_enum(variable)
+    return np.asarray(forcing.data1D.data[forcing.data1D.data_name.index(name)])
+
+
+def test_station_units_from_column_names(tmp_path):
+    meteo = pd.read_csv(CATCHMENT_DIR / "meteo.csv")
+    reference = _station_forcing(
+        CATCHMENT_DIR / "meteo.csv",
+        {"precipitation": "precip(mm/day)", "temperature": "temp(C)"},
+    )
+    variant = pd.DataFrame(
+        {
+            "date": meteo["date"],
+            "precip(mm/h)": meteo["precip(mm/day)"] / 24,  # a daily file
+            "temp(K)": meteo["temp(C)"] + 273.15,
+        }
+    )
+    variant.to_csv(tmp_path / "meteo.csv", index=False)
+    converted = _station_forcing(
+        tmp_path / "meteo.csv",
+        {"precipitation": "precip(mm/h)", "temperature": "temp(K)"},
+    )
+    for variable in ("precipitation", "temperature"):
+        np.testing.assert_allclose(
+            _station_values(converted, variable),
+            _station_values(reference, variable),
+            atol=1e-9,
+        )
+
+
+def test_station_units_argument_overrides_the_column_name(tmp_path):
+    meteo = pd.read_csv(CATCHMENT_DIR / "meteo.csv")
+    pd.DataFrame({"date": meteo["date"], "temp": meteo["temp(C)"] + 273.15}).to_csv(
+        tmp_path / "meteo.csv", index=False
+    )
+    forcing = _station_forcing(
+        tmp_path / "meteo.csv", {"temperature": "temp"}, units={"temp": "K"}
+    )
+    np.testing.assert_allclose(
+        _station_values(forcing, "temperature"), meteo["temp(C)"], atol=1e-9
+    )
+
+
+def test_station_units_for_an_unknown_variable_raise():
+    with pytest.raises(ForcingError, match="not in 'content'"):
+        _station_forcing(
+            CATCHMENT_DIR / "meteo.csv",
+            {"temperature": "temp(C)"},
+            units={"precipitation": "mm"},
+        )
+
+
+def test_station_column_name_without_a_unit_warns(tmp_path, caplog):
+    meteo = pd.read_csv(CATCHMENT_DIR / "meteo.csv")
+    pd.DataFrame({"date": meteo["date"], "temp (Sion)": meteo["temp(C)"]}).to_csv(
+        tmp_path / "meteo.csv", index=False
+    )
+    with caplog.at_level(logging.WARNING):
+        forcing = _station_forcing(tmp_path / "meteo.csv", {"t": "temp (Sion)"})
+    assert "not recognized" in caplog.text
+    np.testing.assert_allclose(
+        _station_values(forcing, "temperature"), meteo["temp(C)"]
+    )
+
+
+def test_spatialized_data_unit(tmp_path):
+    hydro_units = _hydro_units()
+    ids = hydro_units.hydro_units["id"].to_numpy().flatten()
+    dates = pd.date_range("2000-01-01", periods=400, freq="D")
+    celsius = np.outer(_seasonal(400, 5, 10), np.ones(len(ids)))
+    table = pd.DataFrame(celsius + 273.15, columns=[str(int(i)) for i in ids])
+    table.insert(0, "date", dates.strftime("%Y-%m-%d"))
+    table.to_csv(tmp_path / "t.csv", index=False)
+
+    forcing = hb.Forcing(hydro_units)
+    forcing.load_spatialized_data_from_csv(
+        tmp_path / "t.csv", variable="temperature", column_time="date", unit="K"
+    )
+    np.testing.assert_allclose(forcing.data2D.data[0], celsius, atol=1e-9)
+
+
+def test_pet_reads_radiation_in_mj():
+    """The radiation is kept in W m-2 and handed to pyet in MJ m-2 d-1."""
+    forcing = hb.Forcing(_hydro_units())
+    n = len(forcing.hydro_units)
+    forcing.data2D.time = pd.date_range("2000-06-01", periods=3, freq="D")
+    forcing.data2D.data_name = [hb.Forcing.Variable.R_SOLAR]
+    forcing.data2D.data = [np.full((3, n), 250.0)]  # W m-2
+    args = forcing._set_pyet_variables_data({}, ["r_solar"], 0)
+    np.testing.assert_allclose(args["rs"].to_numpy(), 250.0 * 0.0864)
 
 
 def test_station_data_unchanged_file_passes():

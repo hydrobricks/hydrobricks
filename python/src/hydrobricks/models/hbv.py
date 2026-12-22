@@ -297,13 +297,15 @@ class HBV(Model):
         """Build the structure variants for the land cover types.
 
         The primary (structure 1) is the glacier- and water-free **base**: the soil
-        covers (open, forest) with the soil/response/routing routine, plus the
-        catchment-level glacier reservoirs (kept here so the sub-basin, built from
-        structure 1, owns them and they are shared by all units). Optional variants:
+        covers (open, forest) with the soil/response/routing routine. Optional
+        variants:
 
         - a **with-glacier** variant (when a glacier cover is present) adding the
           glacier land covers on top of the base, used by glacierized units while
-          glacier-free units use the base (as in Socont);
+          glacier-free units use the base (as in Socont). The glacier module decides
+          which of its other bricks the base leaves out (``land_cover_keys``): with
+          the default 'gsm' module, the catchment-level glacier reservoirs are only
+          in this variant, so a subbasin without glaciers carries none;
         - a **water** variant (when a water cover is present): only the water
           storage, with no snow (all precipitation enters the open water directly).
 

@@ -301,6 +301,7 @@ preprocessing, e.g. ``catchment.save_unit_ids_raster()``):
          dim_x: E
          dim_y: N
          apply_data_gradient: true         # needs hydro_units.outline + dem
+         # unit: K                         # overrides the file's 'units'
      pet:
        method: Oudin
        lat: 47.3
@@ -314,6 +315,11 @@ gridded data and applied to the hydro units; this needs the catchment
 a ``pet`` source when given, and computed from the temperature otherwise
 (``lat`` can be omitted when an outline/DEM is provided, as it is then
 derived from the catchment).
+
+The gridded data are converted to the units the model reads (°C, mm per time
+step, ...) from the ``units`` attribute of each netCDF variable, or from
+``unit`` when the file declares none or a wrong one. All forcing values are
+checked for plausibility; see :ref:`forcing units <forcing-units>`.
 
 The gridded files are read lazily at run time, so ``validate`` checks the
 paths, patterns and options, while the data itself (variable names, grid,

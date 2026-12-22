@@ -165,6 +165,62 @@ Arguments:
   retrieved from the data and applied to each hydro unit (useful for temperature and
   precipitation). Defaults to ``True`` for temperature and precipitation variables,
   ``False`` for all others.
+* ``unit`` *(optional)*: unit of the data in the file, overriding its ``units``
+  attribute (see :ref:`below <forcing-units>`).
+
+
+.. _forcing-units:
+
+Units
+"""""
+
+The model reads each variable in a fixed unit:
+
+==================================================  ===================
+Variable                                            Model unit
+==================================================  ===================
+temperature, temperature_min/max, dew point         °C
+precipitation, pet                                  mm per time step
+relative_humidity (and min/max)                     %
+wind_speed                                          m s\ :sup:`-1`
+pressure                                            kPa
+sunshine_duration                                   h
+==================================================  ===================
+
+Gridded data are converted to these units from the ``units`` attribute of the
+netCDF variable, following the CF conventions. ERA5 temperatures in ``K`` lose
+273.15, precipitation in ``m`` is multiplied by 1000, and a flux in
+``kg m-2 s-1`` (CORDEX, CMIP) or a rate in ``mm/d`` or ``mm/h`` is multiplied by
+the length of the time step. Relative humidity as a fraction (``1``), wind speed
+in ``km/h`` and pressure in ``Pa`` or ``hPa`` are converted too. Data whose file
+declares no unit are used as they are. If a file declares no unit or a wrong
+one, give the unit yourself:
+
+.. code-block:: python
+
+   forcing.spatialize_from_gridded_data(
+      variable='temperature',
+      path='t2m.nc',
+      var_name='t2m',
+      raster_hydro_units='unit_ids.tif',
+      unit='K',
+   )
+
+An unknown unit read from the file is reported as a warning and the values are
+used unchanged. An unknown unit given as ``unit`` is an error.
+
+Whatever their source (station CSV, gridded or already spatialized), the values
+are then checked for plausibility in the model unit. This catches data in another
+unit, and missing-value codes such as ``-9999`` that should have been read as
+NaN. For example, temperatures averaging above 150 are taken for Kelvin, and
+precipitation that never exceeds 0.2 mm in a step over a year or more is taken for
+metres or a flux. An implausible variable stops the run with an error saying what
+is likely wrong. The bounds are wide: they reject impossible values, not unusual
+ones.
+
+The radiation variables are neither converted nor checked:
+``solar_radiation`` holds the potential radiation in W m\ :sup:`-2` for the
+melt models, but the PET methods read it in MJ m\ :sup:`-2` d\ :sup:`-1`.
 
 
 .. _spatialized-forcing:

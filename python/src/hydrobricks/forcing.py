@@ -22,6 +22,7 @@ from hydrobricks._exceptions import (
     DependencyError,
     ForcingError,
 )
+from hydrobricks._forcing_units import check_plausible
 from hydrobricks._optional import HAS_NETCDF, HAS_PYET, Dataset, pyet
 from hydrobricks.parameters import ParameterSet
 from hydrobricks.time_series import TimeSeries1D, TimeSeries2D
@@ -31,6 +32,24 @@ logger = logging.getLogger(__name__)
 _PYET_PATCH_LOCK = threading.Lock()
 _pyet_patch_users = 0
 _pyet_patched: list[tuple[Any, Any]] = []
+
+
+def _step_in_days(time: Any) -> float:
+    """
+    Spacing of the first two records of a time axis, in days.
+
+    Returns
+    -------
+    The spacing in days, or 1 when the series is too short to tell.
+    """
+    if time is None or len(time) < 2:
+        return 1.0
+
+    time = np.asarray(time)
+    spacing = pd.Timestamp(time[1]) - pd.Timestamp(time[0])
+    step = spacing.total_seconds() / 86400.0
+
+    return step if step > 0 else 1.0
 
 
 def _day_of_year(tindex: pd.DatetimeIndex) -> pd.Series:
@@ -430,6 +449,18 @@ class Forcing:
         )
         self._uncorrected = {}
 
+        # The station values are checked as read: the spatialization clips the
+        # negative ones to zero, which would hide missing-value codes (-9999).
+        step_days = _step_in_days(self.data1D.time)
+        for variable, column in content.items():
+            idx = self.data1D.data_name.index(variable)
+            check_plausible(
+                variable,
+                self.data1D.data[idx],
+                step_days,
+                f"column '{column}' of {Path(path).name}",
+            )
+
     def load_spatialized_data_from_csv(
         self,
         path: str | Path,
@@ -554,6 +585,8 @@ class Forcing:
             unit_values = data[:, indices]
             if self.data2D.time is None or len(self.data2D.time) == 0:
                 self.data2D.time = pd.DatetimeIndex(time)
+
+        check_plausible(var, unit_values, self._forcing_step_in_days(), Path(path).name)
 
         if var in self.data2D.data_name:
             self.data2D.data[self.data2D.data_name.index(var)] = unit_values
@@ -747,6 +780,7 @@ class Forcing:
         gradient_type: str | None = None,
         start_date: str | pd.Timestamp | None = None,
         end_date: str | pd.Timestamp | None = None,
+        unit: str | None = None,
     ) -> None:
         """
         Define a spatialization operation from gridded data to all hydro units.
@@ -790,11 +824,26 @@ class Forcing:
             Modelling period the data is restricted to: the steps outside it are
             dropped before the regridding, so they are neither computed nor kept in
             memory. The data must cover the period. Default: None = no trimming.
+        unit
+            Unit of the data in the file, overriding its 'units' attribute (for a
+            file that declares none, or a wrong one), e.g. 'K', 'kg m-2 s-1', 'm',
+            'mm/d', '1' (a relative humidity as a fraction), 'km/h' or 'hPa'.
+            Default: None = the 'units' attribute of the file. Either way the data
+            are converted to the unit the model reads (°C, mm per time step, %,
+            m s-1, kPa, h); data without a declared unit are used as they are.
 
         Raises
         ------
         ForcingError
             If the variable or method is not recognized.
+
+        Notes
+        -----
+        The regridded values are checked for plausibility in the model unit (e.g.
+        temperatures averaging above 150 are taken for Kelvin, and missing-value
+        codes such as -9999 are refused); an implausible variable raises a
+        ForcingError when the operations are applied. The radiation variables are
+        neither converted nor checked.
         """
         self.get_variable_enum(variable)  # eager validation of the variable name
         if method not in _GRIDDED_SPATIALIZE_METHODS:
@@ -825,6 +874,7 @@ class Forcing:
             ("gradient_type", gradient_type),
             ("start_date", start_date),
             ("end_date", end_date),
+            ("unit", unit),
         ):
             if value is not None:
                 operation[key] = value
@@ -1659,7 +1709,19 @@ class Forcing:
                 start_date=start_date,
                 end_date=end_date,
                 cache_dir=self.cache_dir,
+                variable=str(variable),
+                unit=kwargs.get("unit", None),
             )
+            try:
+                check_plausible(
+                    variable,
+                    self.data2D.data[-1],
+                    self._forcing_step_in_days(),
+                    f"'{var_name}' in {Path(path).name}",
+                )
+            except ForcingError:
+                self.data2D.data.pop()  # keep data and data_name paired
+                raise
             self.data2D.data_name.append(variable)
         else:
             raise ForcingError(
@@ -1765,14 +1827,7 @@ class Forcing:
         -------
         The spacing in days, or 1 when the series is too short to tell.
         """
-        time = getattr(self.data2D, "time", None)
-        if time is None or len(time) < 2:
-            return 1.0
-
-        spacing = pd.Timestamp(time[1]) - pd.Timestamp(time[0])
-        step = spacing.total_seconds() / 86400.0
-
-        return step if step > 0 else 1.0
+        return _step_in_days(getattr(self.data2D, "time", None))
 
     @staticmethod
     def _compute_pet(

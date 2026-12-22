@@ -1577,6 +1577,7 @@ def _validate_gridded_forcing(gridded: Any, base: Path, errors: list[str]) -> di
         "dim_y",
         "apply_data_gradient",
         "gradient_type",
+        "unit",
     }
     out: dict[str, dict] = {}
     for variable, spec in gridded.items():
@@ -1648,6 +1649,10 @@ def _validate_gridded_forcing(gridded: Any, base: Path, errors: list[str]) -> di
             )
             gradient_type = None
         cfg["gradient_type"] = gradient_type
+
+        # Overrides the 'units' attribute of the file (see
+        # Forcing.spatialize_from_gridded_data).
+        cfg["unit"] = _get_str(spec, "unit", where, errors)
 
         out[str(variable)] = cfg
     return out
@@ -3487,6 +3492,7 @@ def _build_project(
                 gradient_type=spec["gradient_type"],
                 start_date=start_date,
                 end_date=end_date,
+                unit=spec.get("unit"),
             )
 
     if fc["radiation"] is not None and not errors:

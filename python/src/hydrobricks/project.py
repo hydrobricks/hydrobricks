@@ -1509,6 +1509,24 @@ def _validate_station_forcing(section: dict, base: Path, errors: list[str]) -> d
         columns = {}
     out["columns"] = columns
 
+    # Units of the columns, overriding those read from the column names (e.g.
+    # 'temp(C)'); see Forcing.load_station_data_from_csv.
+    units = section.get("units")
+    if units is not None and (
+        not isinstance(units, dict)
+        or not all(isinstance(v, str) for v in units.values())
+    ):
+        errors.append(
+            "forcing.units: expected a mapping of variable to unit, e.g. "
+            "{temperature: K, precipitation: mm/h}."
+        )
+        units = None
+    elif units is not None:
+        for variable in units:
+            if variable not in columns:
+                errors.append(f"forcing.units.{variable}: not a variable of 'columns'.")
+    out["units"] = units
+
     out["ref_elevation"] = _get_number(section, "ref_elevation", "forcing", errors)
 
     temperature = section.get("temperature", {}) or {}
@@ -1577,6 +1595,7 @@ def _validate_gridded_forcing(gridded: Any, base: Path, errors: list[str]) -> di
         "dim_y",
         "apply_data_gradient",
         "gradient_type",
+        "unit",
     }
     out: dict[str, dict] = {}
     for variable, spec in gridded.items():
@@ -1649,6 +1668,10 @@ def _validate_gridded_forcing(gridded: Any, base: Path, errors: list[str]) -> di
             gradient_type = None
         cfg["gradient_type"] = gradient_type
 
+        # Overrides the 'units' attribute of the file (see
+        # Forcing.spatialize_from_gridded_data).
+        cfg["unit"] = _get_str(spec, "unit", where, errors)
+
         out[str(variable)] = cfg
     return out
 
@@ -1681,7 +1704,7 @@ def _validate_spatialized_forcing(
         )
         return {}
 
-    valid = {"file", "time", "day_of_year", "columns_are"}
+    valid = {"file", "time", "day_of_year", "columns_are", "unit"}
     out: dict[str, dict] = {}
     for variable, spec in spatialized.items():
         where = f"forcing.spatialized.{variable}"
@@ -1708,6 +1731,7 @@ def _validate_spatialized_forcing(
             cfg["time_column"], cfg["time_format"] = None, None
 
         cfg["columns_are"] = _get_str(spec, "columns_are", where, errors) or "id"
+        cfg["unit"] = _get_str(spec, "unit", where, errors)
         out[str(variable)] = cfg
 
     return out
@@ -1798,6 +1822,7 @@ def _validate_forcing(config: dict, base: Path, errors: list[str]) -> dict:
         "file",
         "time",
         "columns",
+        "units",
         "ref_elevation",
         "temperature",
         "precipitation",
@@ -3386,6 +3411,7 @@ def _build_project(
             content=dict(station["columns"]),
             start_date=start_date,
             end_date=end_date,
+            units=station.get("units"),
         )
 
         # The station data must cover the simulation span (gridded sources are
@@ -3455,6 +3481,7 @@ def _build_project(
                 columns_are=spec["columns_are"],
                 start_date=start_date if spec["day_of_year"] is None else None,
                 end_date=end_date if spec["day_of_year"] is None else None,
+                unit=spec.get("unit"),
             )
 
         time = pd.DatetimeIndex(forcing.data2D.time)
@@ -3487,6 +3514,7 @@ def _build_project(
                 gradient_type=spec["gradient_type"],
                 start_date=start_date,
                 end_date=end_date,
+                unit=spec.get("unit"),
             )
 
     if fc["radiation"] is not None and not errors:

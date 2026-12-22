@@ -1287,7 +1287,7 @@ class SpotpySetup:
     def _skill(self, sim: np.ndarray, obs: np.ndarray) -> float:
         """The discharge skill of (already transformed) series."""
         if not self.obj_func:
-            return spotpy.objectivefunctions.kge_non_parametric(obs, sim)
+            return evaluate(sim, obs, "kge_np")
         if isinstance(self.obj_func, str):
             value = evaluate(sim, obs, self.obj_func)
             return -value if is_error_metric(self.obj_func) else value

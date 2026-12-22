@@ -22,7 +22,13 @@ from hydrobricks._exceptions import (
     DependencyError,
     ForcingError,
 )
+from hydrobricks._forcing_units import (
+    check_plausible,
+    resolve_unit,
+    unit_from_column_name,
+)
 from hydrobricks._optional import HAS_NETCDF, HAS_PYET, Dataset, pyet
+from hydrobricks._units import Unit, convert_unit
 from hydrobricks.parameters import ParameterSet
 from hydrobricks.time_series import TimeSeries1D, TimeSeries2D
 
@@ -31,6 +37,24 @@ logger = logging.getLogger(__name__)
 _PYET_PATCH_LOCK = threading.Lock()
 _pyet_patch_users = 0
 _pyet_patched: list[tuple[Any, Any]] = []
+
+
+def _step_in_days(time: Any) -> float:
+    """
+    Spacing of the first two records of a time axis, in days.
+
+    Returns
+    -------
+    The spacing in days, or 1 when the series is too short to tell.
+    """
+    if time is None or len(time) < 2:
+        return 1.0
+
+    time = np.asarray(time)
+    spacing = pd.Timestamp(time[1]) - pd.Timestamp(time[0])
+    step = spacing.total_seconds() / 86400.0
+
+    return step if step > 0 else 1.0
 
 
 def _day_of_year(tindex: pd.DatetimeIndex) -> pd.Series:
@@ -165,8 +189,8 @@ class Forcing:
         RH = auto()  # Relative humidity [%]
         RH_MIN = auto()  # Minimum relative humidity [%]
         RH_MAX = auto()  # Maximum relative humidity [%]
-        R_NET = auto()  # Net radiation [MJ m-2 d-1]
-        R_SOLAR = auto()  # Solar radiation [MJ m-2 d-1]
+        R_NET = auto()  # Net radiation [W m-2], mean over the time step
+        R_SOLAR = auto()  # Solar radiation [W m-2], mean over the time step
         SD = auto()  # Sunshine duration [h]
         WIND = auto()  # Wind speed [m s-1]
         PRESSURE = auto()  # Atmospheric pressure [kPa]
@@ -352,7 +376,6 @@ class Forcing:
             self.Variable.RH,
             self.Variable.RH_MIN,
             self.Variable.RH_MAX,
-            self.Variable.R_NET,
             self.Variable.R_SOLAR,
             self.Variable.SD,
             self.Variable.WIND,
@@ -364,6 +387,7 @@ class Forcing:
             self.Variable.T_MIN,
             self.Variable.T_MAX,
             self.Variable.T_DEW_POINT,
+            self.Variable.R_NET,  # negative at night and over snow in winter
         ]:
             return True
         else:
@@ -379,9 +403,15 @@ class Forcing:
         content: dict[str, str] | None = None,
         start_date: str | pd.Timestamp | None = None,
         end_date: str | pd.Timestamp | None = None,
+        units: dict[str, str] | None = None,
     ) -> None:
         """
         Read 1D time series data from CSV file for a single station.
+
+        The values are converted to the units the model reads (see
+        :ref:`forcing units <forcing-units>`). The unit of a column is the one at
+        the end of its name, in parentheses or brackets ('temp(C)', 'P [mm/h]'), or
+        the one given in ``units``; a column without either is used as it is.
 
         Parameters
         ----------
@@ -398,6 +428,10 @@ class Forcing:
         start_date, end_date
             Modelling period the data is restricted to; either bound can be given
             on its own. Default: None = the whole file is kept.
+        units
+            Units of the columns, by variable name or alias, overriding the units
+            read from the column names. Example: {'temperature': 'K'}.
+            Default: None = the units of the column names.
 
         Raises
         ------
@@ -419,6 +453,15 @@ class Forcing:
         for key in list(content.keys()):
             enum_val = self.get_variable_enum(key)
             content[enum_val] = content.pop(key)
+        declared_units = {
+            self.get_variable_enum(key): unit for key, unit in (units or {}).items()
+        }
+        for variable in declared_units:
+            if variable not in content:
+                raise ForcingError(
+                    f"A unit is given for '{variable}', which is not in 'content'.",
+                    variable=str(variable),
+                )
 
         self.data1D.load_from_csv(
             path,
@@ -430,6 +473,36 @@ class Forcing:
         )
         self._uncorrected = {}
 
+        # To the model units, then checked: the spatialization clips the negative
+        # values to zero, which would hide missing-value codes (-9999).
+        step_days = _step_in_days(self.data1D.time)
+        for variable, column in content.items():
+            idx = self.data1D.data_name.index(variable)
+            source = f"column '{column}' of {Path(path).name}"
+            if variable in declared_units:
+                conversion = resolve_unit(
+                    declared_units[variable], variable, source, declared=True
+                )
+            else:
+                conversion = resolve_unit(
+                    unit_from_column_name(column), variable, source
+                )
+            if not conversion.is_identity:
+                logger.info(
+                    f"Converting {source} "
+                    f"{conversion.describe(step_days * 86400.0)}."
+                )
+                self.data1D.data[idx] = conversion.apply(
+                    np.asarray(self.data1D.data[idx], dtype=float),
+                    step_days * 86400.0,
+                )
+            check_plausible(
+                variable,
+                self.data1D.data[idx],
+                step_days,
+                f"column '{column}' of {Path(path).name}",
+            )
+
     def load_spatialized_data_from_csv(
         self,
         path: str | Path,
@@ -440,6 +513,7 @@ class Forcing:
         columns_are: str = "id",
         start_date: str | None = None,
         end_date: str | None = None,
+        unit: str | None = None,
     ) -> None:
         """
         Load forcing that is already spatialized, one column per unit or per group.
@@ -480,6 +554,10 @@ class Forcing:
             Keep only the records from this date on (dated series only).
         end_date
             Keep only the records up to this date (dated series only).
+        unit
+            Unit of the values (e.g. 'K', 'mm/h', 'MJ m-2 d-1'), converted to the
+            unit the model reads (see :ref:`forcing units <forcing-units>`).
+            Default: None = the values are in the model unit already.
 
         Raises
         ------
@@ -554,6 +632,17 @@ class Forcing:
             unit_values = data[:, indices]
             if self.data2D.time is None or len(self.data2D.time) == 0:
                 self.data2D.time = pd.DatetimeIndex(time)
+
+        step_days = self._forcing_step_in_days()
+        if unit is not None:
+            conversion = resolve_unit(unit, var, Path(path).name, declared=True)
+            if not conversion.is_identity:
+                logger.info(
+                    f"Converting {Path(path).name} "
+                    f"{conversion.describe(step_days * 86400.0)}."
+                )
+                unit_values = conversion.apply(unit_values, step_days * 86400.0)
+        check_plausible(var, unit_values, step_days, Path(path).name)
 
         if var in self.data2D.data_name:
             self.data2D.data[self.data2D.data_name.index(var)] = unit_values
@@ -747,6 +836,7 @@ class Forcing:
         gradient_type: str | None = None,
         start_date: str | pd.Timestamp | None = None,
         end_date: str | pd.Timestamp | None = None,
+        unit: str | None = None,
     ) -> None:
         """
         Define a spatialization operation from gridded data to all hydro units.
@@ -790,11 +880,26 @@ class Forcing:
             Modelling period the data is restricted to: the steps outside it are
             dropped before the regridding, so they are neither computed nor kept in
             memory. The data must cover the period. Default: None = no trimming.
+        unit
+            Unit of the data in the file, overriding its 'units' attribute (for a
+            file that declares none, or a wrong one), e.g. 'K', 'kg m-2 s-1', 'm',
+            'mm/d', '1' (a relative humidity as a fraction), 'km/h' or 'hPa'.
+            Default: None = the 'units' attribute of the file. Either way the data
+            are converted to the unit the model reads (°C, mm per time step, %,
+            m s-1, kPa, h); data without a declared unit are used as they are.
 
         Raises
         ------
         ForcingError
             If the variable or method is not recognized.
+
+        Notes
+        -----
+        The regridded values are checked for plausibility in the model unit (e.g.
+        temperatures averaging above 150 are taken for Kelvin, and missing-value
+        codes such as -9999 are refused); an implausible variable raises a
+        ForcingError when the operations are applied. The radiation variables are
+        neither converted nor checked.
         """
         self.get_variable_enum(variable)  # eager validation of the variable name
         if method not in _GRIDDED_SPATIALIZE_METHODS:
@@ -825,6 +930,7 @@ class Forcing:
             ("gradient_type", gradient_type),
             ("start_date", start_date),
             ("end_date", end_date),
+            ("unit", unit),
         ):
             if value is not None:
                 operation[key] = value
@@ -1659,7 +1765,19 @@ class Forcing:
                 start_date=start_date,
                 end_date=end_date,
                 cache_dir=self.cache_dir,
+                variable=str(variable),
+                unit=kwargs.get("unit", None),
             )
+            try:
+                check_plausible(
+                    variable,
+                    self.data2D.data[-1],
+                    self._forcing_step_in_days(),
+                    f"'{var_name}' in {Path(path).name}",
+                )
+            except ForcingError:
+                self.data2D.data.pop()  # keep data and data_name paired
+                raise
             self.data2D.data_name.append(variable)
         else:
             raise ForcingError(
@@ -1765,14 +1883,7 @@ class Forcing:
         -------
         The spacing in days, or 1 when the series is too short to tell.
         """
-        time = getattr(self.data2D, "time", None)
-        if time is None or len(time) < 2:
-            return 1.0
-
-        spacing = pd.Timestamp(time[1]) - pd.Timestamp(time[0])
-        step = spacing.total_seconds() / 86400.0
-
-        return step if step > 0 else 1.0
+        return _step_in_days(getattr(self.data2D, "time", None))
 
     @staticmethod
     def _compute_pet(
@@ -1906,9 +2017,12 @@ class Forcing:
                 self.Variable.PRESSURE: "pressure",
             }
 
-            pyet_args[pyet_var_name.get(v)] = pd.Series(
-                self.data2D.data[idx][:, i_unit], index=self.data2D.time
-            )
+            values = self.data2D.data[idx][:, i_unit]
+            if v in (self.Variable.R_NET, self.Variable.R_SOLAR):
+                # Kept in W m-2 (the unit of the potential radiation used by the
+                # melt); pyet reads the radiation in MJ m-2 d-1.
+                values = convert_unit(values, Unit.W_M2, Unit.MJ_M2_D)
+            pyet_args[pyet_var_name.get(v)] = pd.Series(values, index=self.data2D.time)
 
         # Tmin and Tmax are spatialized independently (each with its own gradient), so
         # on days with a small diurnal range they can cross. Methods using the range

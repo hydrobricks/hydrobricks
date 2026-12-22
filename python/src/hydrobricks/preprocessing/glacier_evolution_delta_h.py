@@ -14,7 +14,10 @@ from hydrobricks._optional import HAS_PYPROJ, rasterio
 from hydrobricks.preprocessing.glacier_cover import (
     extract_glacier_mask_from_shapefile,
     extract_ice_thickness_and_mask,
+    flatten_glacier_table,
+    glacier_table_with_units,
     initialize_glacier_cover,
+    read_glacier_table,
 )
 
 if TYPE_CHECKING:
@@ -245,17 +248,17 @@ class GlacierEvolutionDeltaH:
         change_df = pd.DataFrame(
             [[band_id, elevations[band_id - 1], 0.0, 0.0, 0.0] for band_id in band_ids],
             columns=[
-                ("band_id", "-"),
-                ("elevation", "m"),
-                ("glacier_thickness_old", "m"),
-                ("glacier_thickness_new", "m"),
-                ("glacier_thickness_diff", "m"),
+                "band_id",
+                "elevation",
+                "glacier_thickness_old",
+                "glacier_thickness_new",
+                "glacier_thickness_diff",
             ],
         )
 
         # Update the dataframe with the ice thickness
         for idx, row in change_df.iterrows():
-            band_id = row[("band_id", "-")]
+            band_id = row["band_id"]
             mask_band = map_bands_ids == band_id
             mask_nan = np.isnan(ice_thickness_old) | np.isnan(ice_thickness_new)
 
@@ -283,19 +286,19 @@ class GlacierEvolutionDeltaH:
             else:
                 mean_thickness_diff = 0.0
 
-            change_df.at[idx, ("glacier_thickness_old", "m")] = mean_thickness_old
-            change_df.at[idx, ("glacier_thickness_new", "m")] = mean_thickness_new
-            change_df.at[idx, ("glacier_thickness_diff", "m")] = mean_thickness_diff
+            change_df.at[idx, "glacier_thickness_old"] = mean_thickness_old
+            change_df.at[idx, "glacier_thickness_new"] = mean_thickness_new
+            change_df.at[idx, "glacier_thickness_diff"] = mean_thickness_diff
 
         # Keep the bands of the reference glacier extent.
         if extent == "new":
-            keep = change_df["glacier_thickness_new", "m"] > 0
+            keep = change_df["glacier_thickness_new"] > 0
         else:
-            keep = change_df["glacier_thickness_old", "m"] > 0
+            keep = change_df["glacier_thickness_old"] > 0
         change_df = change_df[keep].reset_index(drop=True)
 
         # Smooth the thickness change curve
-        ser_dh = -change_df["glacier_thickness_diff", "m"]
+        ser_dh = -change_df["glacier_thickness_diff"]
         ser_dh[ser_dh < 0] = 0
         if smooth_window is not None and smooth_window:
             if np.isfinite(ser_dh).any():
@@ -312,11 +315,11 @@ class GlacierEvolutionDeltaH:
         max_dh = np.nanmax(ser_dh)
         if max_dh > 0:
             ser_dh = ser_dh / max_dh
-        change_df["dh", "-"] = ser_dh
+        change_df["dh"] = ser_dh
 
         # Normalize the elevation
-        change_df["normalized_elevation", "-"] = _normalize_elevations(
-            change_df["elevation", "m"].values
+        change_df["normalized_elevation"] = _normalize_elevations(
+            change_df["elevation"].values
         )
 
         return change_df
@@ -418,11 +421,11 @@ class GlacierEvolutionDeltaH:
                 for band_id, unit_id, area in glacier_patches
             ],
             columns=[
-                ("band_id", "-"),
-                ("elevation", "m"),
-                ("glacier_area", "m2"),
-                ("glacier_thickness", "m"),
-                ("hydro_unit_id", "-"),
+                "band_id",
+                "elevation",
+                "glacier_area",
+                "glacier_thickness",
+                "hydro_unit_id",
             ],
         )
 
@@ -435,8 +438,8 @@ class GlacierEvolutionDeltaH:
 
             # Update the dataframe with the ice thickness
             for i_row, (idx, row) in enumerate(glacier_df.iterrows()):
-                band_id = row[("band_id", "-")]
-                unit_id = row[("hydro_unit_id", "-")]
+                band_id = row["band_id"]
+                unit_id = row["hydro_unit_id"]
 
                 # Get the ice thickness for the corresponding band and unit
                 mask_band = map_bands_ids == band_id
@@ -454,17 +457,15 @@ class GlacierEvolutionDeltaH:
                 else:
                     mean_thickness = 0.0
 
-                glacier_df.at[idx, ("glacier_thickness", "m")] = mean_thickness
+                glacier_df.at[idx, "glacier_thickness"] = mean_thickness
 
         else:
             # Estimation of the overall ice volume using the volume-area scaling of
             # Bahr et al. (1997), to estimate the mean ice thickness.
-            total_area = float(np.sum(glacier_df[("glacier_area", "m2")]))
+            total_area = float(np.sum(glacier_df["glacier_area"]))
             mean_thickness = bahr_mean_ice_thickness(total_area)
-            # The columns are flat tuple labels: .loc[mask, (name, unit)] would create
-            # two new columns 'name' and 'unit' instead of writing this one.
-            nonzero_mask = glacier_df[("glacier_area", "m2")].to_numpy() != 0
-            glacier_df[("glacier_thickness", "m")] = np.where(
+            nonzero_mask = glacier_df["glacier_area"].to_numpy() != 0
+            glacier_df["glacier_thickness"] = np.where(
                 nonzero_mask, mean_thickness, 0.0
             )
 
@@ -472,7 +473,7 @@ class GlacierEvolutionDeltaH:
                 # No thickness per pixel: every glacier pixel gets the mean thickness.
                 px_area = catchment.get_dem_pixel_area()
                 self.px_ice_we = np.empty((1, len(glacier_df)), dtype=object)
-                for i_row, area in enumerate(glacier_df[("glacier_area", "m2")]):
+                for i_row, area in enumerate(glacier_df["glacier_area"]):
                     n_px = int(round(area / px_area))
                     thickness = mean_thickness if n_px > 0 else 0.0
                     self.px_ice_we[0, i_row] = np.full(
@@ -531,13 +532,21 @@ class GlacierEvolutionDeltaH:
             1730        9375            23.2                3
             ...         ...             ...                 ...
 
+            The second header row, with the units, is optional: without it, the
+            values must be in the units above; with it, they are converted to them
+            (e.g. an area in km2). Such a file is written by
+            :func:`~hydrobricks.preprocessing.glacier_cover.save_glacier_table`.
+
             If not provided, the glacier data is assumed to be already loaded in the
             glacier_df attribute or to be passed as a DataFrame.
 
         glacier_df
-            DataFrame containing glacier data. Alternative to glacier_profile_csv.
+            DataFrame containing glacier data, with the columns above as plain names
+            and the values in those units. Alternative to glacier_profile_csv.
         observed_dh
-            Optional dataframe containing observed delta-h values.
+            Optional dataframe containing observed delta-h values, with ``dh`` and
+            ``normalized_elevation`` columns (as returned by
+            :meth:`compute_ice_thickness_change`).
         nb_increments
             Number of increments for glacier mass balance calculation. Default is 200.
         update_width
@@ -574,9 +583,13 @@ class GlacierEvolutionDeltaH:
 
         if glacier_profile_csv is not None:
             # Read the glacier data
-            self.glacier_df = pd.read_csv(glacier_profile_csv, header=[0, 1])
+            self.glacier_df = read_glacier_table(glacier_profile_csv)
         elif glacier_df is not None:
-            self.glacier_df = glacier_df
+            self.glacier_df = flatten_glacier_table(glacier_df)
+        elif self.glacier_df is not None:
+            self.glacier_df = flatten_glacier_table(self.glacier_df)
+        if observed_dh is not None:
+            observed_dh = flatten_glacier_table(observed_dh)
         if self.glacier_df is None:
             raise DataError(
                 "Glacier data is not defined. "
@@ -601,15 +614,15 @@ class GlacierEvolutionDeltaH:
         # We have to remove the bands with no glacier area
         # (otherwise the min and max elevations are wrong)
         self.glacier_df = self.glacier_df.drop(
-            self.glacier_df[self.glacier_df[("glacier_area", "m2")] == 0].index
+            self.glacier_df[self.glacier_df["glacier_area"] == 0].index
         )
 
         # Extract the relevant columns
-        elev_bands_parts = self.glacier_df[("elevation", "m")].values
-        initial_areas_m2 = self.glacier_df[("glacier_area", "m2")].values
-        initial_we_mm = self.glacier_df[("glacier_thickness", "m")].values
+        elev_bands_parts = self.glacier_df["elevation"].values
+        initial_areas_m2 = self.glacier_df["glacier_area"].values
+        initial_we_mm = self.glacier_df["glacier_thickness"].values
         initial_we_mm = initial_we_mm * ICE_WE * 1000
-        hydro_unit_ids = self.glacier_df[("hydro_unit_id", "-")].values
+        hydro_unit_ids = self.glacier_df["hydro_unit_id"].values
 
         # Cache lookup: the key covers the exact inputs of the increment loop
         # (the resolved glacier data and options), so the upstream extraction
@@ -620,7 +633,11 @@ class GlacierEvolutionDeltaH:
         ]
         payload_dir = None
         if cache_dir is not None:
-            hash_bytes = [self.glacier_df.to_csv(index=False).encode()]
+            # Hashed as written to a CSV file, with the units row, so that a profile
+            # read from a file keeps the key it had with (name, unit) columns.
+            hash_bytes = [
+                glacier_table_with_units(self.glacier_df).to_csv(index=False).encode()
+            ]
             if self.pixel_based_approach:
                 px_parts = [
                     np.asarray(a, dtype=float).ravel() for a in self.px_ice_we[0]
@@ -642,7 +659,9 @@ class GlacierEvolutionDeltaH:
                     else None
                 ),
                 "observed_dh": (
-                    observed_dh.to_csv(index=False) if observed_dh is not None else None
+                    glacier_table_with_units(observed_dh).to_csv(index=False)
+                    if observed_dh is not None
+                    else None
                 ),
             }
             key = caching.cache_key(config, hash_bytes=hash_bytes)
@@ -886,8 +905,8 @@ class GlacierEvolutionDeltaH:
 
         elif observed_dh is not None:
             # Use observed delta-h values
-            obs_norm_dh = observed_dh["dh", "-"].values
-            obs_norm_elev = observed_dh["normalized_elevation", "-"].values
+            obs_norm_dh = observed_dh["dh"].values
+            obs_norm_elev = observed_dh["normalized_elevation"].values
 
             # Interpolate to the model elevation bands
             interp_norm_dh = np.interp(

@@ -15,6 +15,7 @@ import pandas as pd
 
 from hydrobricks import caching
 from hydrobricks._exceptions import ConfigurationError, DataError, DependencyError
+from hydrobricks._forcing_units import model_unit, resolve_unit
 from hydrobricks._optional import (
     HAS_NETCDF,
     HAS_RASTERIO,
@@ -41,6 +42,18 @@ def _available_cpus() -> int:
     if hasattr(os, "sched_getaffinity"):  # Linux
         return len(os.sched_getaffinity(0)) or 1
     return os.cpu_count() or 1
+
+
+def _step_seconds(time: Any) -> float | None:
+    """Spacing of the first two records of a time axis [s], or None if unknown."""
+    if time is None or len(time) < 2:
+        return None
+    try:
+        spacing = pd.Timestamp(np.asarray(time)[1]) - pd.Timestamp(np.asarray(time)[0])
+    except (TypeError, ValueError):
+        return None
+    seconds = spacing.total_seconds()
+    return seconds if seconds > 0 else None
 
 
 class TimeSeries:
@@ -152,6 +165,8 @@ class TimeSeries2D(TimeSeries):
         start_date: str | pd.Timestamp | None = None,
         end_date: str | pd.Timestamp | None = None,
         cache_dir: str | Path | None = None,
+        variable: str | None = None,
+        unit: str | None = None,
     ) -> None:
         """
         Regrid time series data from netCDF files. The spatialization is done using a
@@ -209,6 +224,15 @@ class TimeSeries2D(TimeSeries):
             Directory where the regridded result is cached as a CSV file keyed
             by a hash of the inputs and options; an identical request reloads
             it instead of recomputing. Default: None (caching disabled).
+        variable
+            The forcing variable the data are for (a Forcing.Variable value, e.g.
+            't' or 'p'). When given, the data are converted from the unit of the
+            file (its 'units' attribute, or 'unit') to the unit the model reads for
+            that variable. Default: None = the values are used as they are.
+        unit
+            Unit of the data, overriding the 'units' attribute of the file (for a
+            file that declares none, or a wrong one). Only used with 'variable'.
+            Default: None = the 'units' attribute of the file.
 
         Raises
         ------
@@ -254,6 +278,11 @@ class TimeSeries2D(TimeSeries):
         else:
             nc_files = sorted(Path(path).glob(file_pattern))
 
+        # A unit given by the user is checked up front. The unit of the file is read
+        # when the data are regridded, so that a cache hit does not open the file.
+        if variable is not None and unit is not None:
+            resolve_unit(unit, variable, f"'{var_name}'", declared=True)
+
         # Cache lookup: reload a previously regridded result for an identical
         # request (same discretization, options and input files).
         cache_path = None
@@ -292,6 +321,12 @@ class TimeSeries2D(TimeSeries):
                     else None
                 ),
             }
+            # The result is in the model unit of the variable (variables read in the
+            # same unit share it). The unit read from the file is covered by the
+            # signature of the file; a unit given by the user is not.
+            if variable is not None:
+                config["model_unit"] = model_unit(variable)
+                config["unit"] = unit
             key = caching.cache_key(
                 config,
                 caching.source_signature(nc_files),
@@ -479,6 +514,18 @@ class TimeSeries2D(TimeSeries):
         # Extract variable
         data_var = nc_data[var_name]
 
+        # Its unit: given by the user, or the 'units' attribute of the file
+        conversion = None
+        if variable is not None:
+            source = f"'{var_name}' in {Path(nc_files[0]).name if nc_files else path}"
+            if unit is not None:
+                conversion = resolve_unit(unit, variable, source, declared=True)
+            else:
+                file_unit = data_var.attrs.get("units")
+                if file_unit is None:
+                    logger.debug(f"No 'units' attribute for {source}: used as is.")
+                conversion = resolve_unit(file_unit, variable, source)
+
         # Specify the CRS if not specified
         if data_var.rio.crs is None:
             with warnings.catch_warnings():
@@ -496,6 +543,14 @@ class TimeSeries2D(TimeSeries):
         data_var = self._select_relevant_extent(
             data_var, data_crs, dim_x, dim_y, ref_data
         )
+
+        # Convert to the model unit before the regridding: the regridding skips the
+        # missing cells (as zeros), which an offset (K to °C) does not survive.
+        if conversion is not None and not conversion.is_identity:
+            step_seconds = _step_seconds(self.time)
+            logger.info(f"Converting '{var_name}' {conversion.describe(step_seconds)}.")
+            with xr.set_options(keep_attrs=True):  # keeps the CRS (grid_mapping)
+                data_var = conversion.apply(data_var, step_seconds)
 
         # Rename spatial dimensions
         if dim_x != "x":

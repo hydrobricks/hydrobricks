@@ -302,6 +302,40 @@ def test_socont_original_preset_sets_the_published_options():
     assert not socont.generate_parameters().has("lp")
 
 
+def test_socont_k_slow_1_minimum_depends_on_the_preset():
+    default = models.Socont().generate_parameters().get_parameter("k_slow_1")
+    original = models.Socont(preset="original").generate_parameters()
+    assert (default.min, default.max) == (0.001, 1)
+    assert original.get_parameter("k_slow_1").min == 0.0001
+
+
+def test_socont_low_flows_preset_adds_a_groundwater_layer():
+    socont = models.Socont(preset="low_flows")
+    assert socont.options["soil_storage_nb"] == 2
+    assert socont.options["percolation_process"] == "percolation:power_law"
+    params = socont.generate_parameters()
+    expected = {
+        "A": (50, 1000, 200),
+        "lp": (0.4, 1, 0.7),
+        "k_slow_2": (0.0005, 0.1, 0.01),
+    }
+    for name, (low, high, value) in expected.items():
+        param = params.get_parameter(name)
+        assert (param.min, param.max) == pytest.approx((low, high))
+        assert param.value == pytest.approx(value)
+    assert params.get_parameter("k_slow_1").min == 0.001
+    assert params.has("percol_max")
+
+
+def test_socont_low_flows_preset_with_one_layer_skips_the_second_layer(caplog):
+    with caplog.at_level(logging.WARNING):
+        socont = models.Socont(preset="low_flows", soil_storage_nb=1)
+    params = socont.generate_parameters()
+    assert not params.has("k_slow_2")
+    assert params.get_parameter("lp").min == 0.4
+    assert "soil_storage_nb" in caplog.text
+
+
 def test_socont_preset_yields_to_explicit_options_with_a_warning(caplog):
     with caplog.at_level(logging.WARNING):
         socont = models.Socont(preset="original", soil_storage_nb=2)

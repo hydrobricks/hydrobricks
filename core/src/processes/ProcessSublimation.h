@@ -3,7 +3,7 @@
 
 #include "Forcing.h"
 #include "Includes.h"
-#include "Process.h"
+#include "ProcessBase.h"
 
 /**
  * Base class for snow sublimation processes.

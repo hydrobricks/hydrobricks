@@ -94,6 +94,10 @@ void LogSetLevel(LogLevel level) {
     GetState().level = level;
 }
 
+LogLevel LogGetLevel() {
+    return GetState().level;
+}
+
 void LogSetFile(const std::string& path) {
     auto& state = GetState();
     std::lock_guard<std::mutex> lock(state.mutex);

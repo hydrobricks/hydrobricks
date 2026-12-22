@@ -68,6 +68,11 @@ class LogScope {
 void LogSetLevel(LogLevel level);
 
 /**
+ * Get the current minimum log level.
+ */
+[[nodiscard]] LogLevel LogGetLevel();
+
+/**
  * Open a log file at the given path (in addition to stderr output).
  */
 void LogSetFile(const std::string& path);

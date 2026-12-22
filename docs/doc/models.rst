@@ -249,14 +249,29 @@ GSM-Socont is a conceptual glacio-hydrological model described in :cite:t:`Schae
 Specific options
 ^^^^^^^^^^^^^^^^^
 
-* ``preset``: ``hydrobricks`` (default, the current defaults below) or
-  ``original``. ``original`` sets the options to the published model of
-  :cite:t:`Schaefli2005`: one slow reservoir, ``socont_runoff``, ``et:socont``,
-  ``infiltration:socont``, ``melt:degree_day`` and the GSM glacier module, without
-  snow redistribution or sublimation. Options given explicitly still apply, with a
-  warning when they depart from the original. The rain/snow split is not pinned.
-  The model is still solved in continuous time, so it approximates the original
-  discrete scheme rather than reproducing it to the digit.
+* ``preset``: ``hydrobricks`` (default, the current defaults below),
+  ``original`` or ``low_flows``. Options given explicitly still apply, with a
+  warning when they depart from the preset.
+
+  - ``original`` sets the options to the published model of
+    :cite:t:`Schaefli2005`: one slow reservoir, ``socont_runoff``, ``et:socont``,
+    ``infiltration:socont``, ``melt:degree_day`` and the GSM glacier module,
+    without snow redistribution or sublimation, and keeps ``k_slow_1`` down to
+    0.0001. The rain/snow split is not pinned. The model is still solved in
+    continuous time, so it approximates the original discrete scheme rather than
+    reproducing it to the digit.
+  - ``low_flows`` adds a groundwater layer fed by a power-law percolation
+    (``soil_storage_nb: 2``, ``percolation_process: percolation:power_law``) and
+    narrows ``A`` to [50, 1000] (starting at 200), ``lp`` to [0.4, 1] (0.7) and
+    ``k_slow_2`` to [0.0005, 0.1] (0.01). It is meant for a calibration that
+    scores the low flows too: the preset does not set the objective, so pair it
+    with a combined one, e.g. ``calibration: {transform: [none, "power(0.2)"]}``
+    (see :ref:`discharge transformations <discharge-transformations>`). On four
+    Swiss catchments (30-year calibration, 10-year validation), this pairing
+    scored a validation KGE of 0.915 on :math:`q^{0.2}` and 0.865 on
+    :math:`q^{-0.5}`, against 0.845 and 0.763 for the default model calibrated on
+    the KGE of :math:`q`, for 0.005 less on :math:`q` (0.876 vs 0.881). With the
+    KGE of :math:`q` alone, the groundwater layer brought nothing.
 * ``soil_storage_nb``: ``1`` or ``2``. Number of soil reservoirs; the second
   represents the baseflow component (not in the original model).
 * ``percolation_process``: percolation from the first to the second soil
@@ -406,10 +421,13 @@ Parameters
   - Maximum storage capacity of the slow reservoir.
   - Full name: ``slow_reservoir:capacity``.
 
-* ``k_slow``, ``k_slow_1`` *(1/d, no default, [0.0001, 1], log transform)*
+* ``k_slow``, ``k_slow_1`` *(1/d, no default, [0.001, 1], log transform)*
 
   - Response factor for the slow reservoir. Same as :math:`k` in :cite:t:`Schaefli2005`,
     but in different units.
+  - The minimum is 0.0001 with ``preset: original``. Below 0.001 (a time constant
+    of about 3 years), the reservoir becomes a near-closed store that the
+    calibration uses to hide water, at the expense of the validation.
   - Calibrated in log space as :math:`\log(k/24)`, the logarithm of the rate in
     1/h of the reference implementation (see
     :ref:`parameter transforms <parameter-transforms>`).

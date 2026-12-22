@@ -9,6 +9,7 @@
 #include "ActionGlacierEvolutionDeltaH.h"
 #include "ActionGlacierSnowToIceTransformation.h"
 #include "ActionLandCoverChange.h"
+#include "BindPotentialRadiation.h"
 #include "ContentTypes.h"
 #include "Includes.h"
 #include "ModelHydro.h"
@@ -170,6 +171,8 @@ PYBIND11_MODULE(_hydrobricks, m) {
     m.def("set_max_log_level", &SetMaxLogLevel, "Set the log level to max (max verbosity).");
     m.def("set_debug_log_level", &SetDebugLogLevel, "Set the log level to debug.");
     m.def("set_message_log_level", &SetMessageLogLevel, "Set the log level to message (standard).");
+
+    BindPotentialRadiation(m);
 
     py::class_<SettingsModel>(m, "SettingsModel")
         .def(py::init<>())
@@ -344,13 +347,13 @@ PYBIND11_MODULE(_hydrobricks, m) {
             "Initialize the basin.", "spatial_structure"_a);
 
     py::class_<Parameter>(m, "Parameter")
-        .def(py::init<const string&, float>())
+        .def(py::init<const string&, float>(), "name"_a, "value"_a)
         .def_property("name", &Parameter::GetName, &Parameter::SetName)
-        .def_property("value", &Parameter::GetValue, &Parameter::SetValue)
+        .def_property("value", &Parameter::GetValue, py::cpp_function(&Parameter::SetValue, "self"_a, "value"_a))
         .def("get_name", &Parameter::GetName, "Get the parameter name.")
-        .def("set_name", &Parameter::SetName, "Set the parameter name.")
+        .def("set_name", &Parameter::SetName, "Set the parameter name.", "name"_a)
         .def("get_value", &Parameter::GetValue, "Get the parameter value.")
-        .def("set_value", &Parameter::SetValue, "Set the parameter value.")
+        .def("set_value", &Parameter::SetValue, "Set the parameter value.", "value"_a)
         .def("set_modifier", &Parameter::SetModifier, "Set the parameter modifier.", "modifier"_a)
         .def("has_modifier", &Parameter::HasModifier, "Check if the parameter has a modifier.")
         .def("update_from_modifier", &Parameter::UpdateFromModifier, "Update the parameter value using its modifier.",
@@ -378,7 +381,8 @@ PYBIND11_MODULE(_hydrobricks, m) {
         .def("updates_on_month_change", &ParameterModifier::UpdatesOnMonthChange)
         .def("updates_on_date_change", &ParameterModifier::UpdatesOnDateChange);
 
-    py::class_<TimeSeries>(m, "TimeSeries")
+    // Smart holder: ModelHydro::AddTimeSeries takes the ownership (std::unique_ptr) of a Python-created object.
+    py::classh<TimeSeries>(m, "TimeSeries")
         .def_static("create", &TimeSeries::Create, "data_name"_a, "time"_a, "ids"_a, "data"_a);
 
     py::class_<ModelHydro>(m, "ModelHydro")
@@ -393,11 +397,15 @@ PYBIND11_MODULE(_hydrobricks, m) {
         .def("open_log", &ModelHydro::OpenLog,
              "Open the model's own log file (hydrobricks_<timestamp>.log) in the given directory.", "directory"_a)
         .def("close_log", &ModelHydro::CloseLog, "Flush and close the model's own log file.")
-        .def("add_action", &ModelHydro::AddAction, "Adding a action to the model.", "action"_a)
+        // The model only stores a pointer to the action: keep the Python object alive as long as the model.
+        .def("add_action", &ModelHydro::AddAction, py::keep_alive<1, 2>(), "Adding a action to the model.",
+             "action"_a.none(false))
         .def("get_action_count", &ModelHydro::GetActionCount, "Get the number of actions.")
         .def("get_sporadic_action_item_count", &ModelHydro::GetSporadicActionItemCount,
              "Get the number of action items.")
-        .def("add_time_series", &ModelHydro::AddTimeSeries, "Adding a time series to the model.", "time_series"_a)
+        .def("add_time_series", &ModelHydro::AddTimeSeries,
+             "Adding a time series to the model, which takes its ownership (the Python object is unusable afterwards).",
+             "time_series"_a.none(false))
         .def("create_time_series", &ModelHydro::CreateTimeSeries, "Create a time series and add it to the model.",
              "data_name"_a, "time"_a, "ids"_a, "data"_a)
         .def("clear_time_series", &ModelHydro::ClearTimeSeries,
@@ -508,14 +516,31 @@ PYBIND11_MODULE(_hydrobricks, m) {
         .def("get_day", &ActionGlacierSnowToIceTransformation::GetDay,
              "Get the day of the month the action is applied (1-31).");
 
-    // LogNull: temporarily suppresses all log output below Error (RAII-style).
+    // LogNull: suppresses all log output below Error from its creation until the end of its 'with' block (or until it
+    // is deleted, without one), then restores the previous log level.
     struct LogNull {
-        LogNull() {
+        LogNull()
+            : previous(LogGetLevel()) {
             LogSetLevel(LogLevel::Error);
         }
         ~LogNull() {
-            LogSetLevel(LogLevel::Message);
+            Restore();
         }
+        LogNull(const LogNull&) = delete;
+        LogNull& operator=(const LogNull&) = delete;
+
+        void Restore() {
+            if (active) {
+                LogSetLevel(previous);
+                active = false;
+            }
+        }
+
+        LogLevel previous;
+        bool active = true;
     };
-    py::class_<LogNull>(m, "LogNull").def(py::init<>());
+    py::class_<LogNull>(m, "LogNull", "Suppress the log output below the error level, e.g. in a 'with' block.")
+        .def(py::init<>())
+        .def("__enter__", [](py::object self) { return self; })
+        .def("__exit__", [](LogNull& self, const py::args&) { self.Restore(); });
 }

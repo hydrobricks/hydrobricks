@@ -197,7 +197,8 @@ Additional keyword arguments control each criterion independently:
    * - ``elevation_number``
      - Number of bands for the quantiles method; default ``100``.
    * - ``min_elevation`` / ``max_elevation``
-     - Force the elevation range.
+     - Force the elevation range. Cells outside it belong to no hydro unit
+       (a warning gives their area).
    * - ``slope_method``
      - ``'equal_intervals'`` or ``'quantiles'``; default ``'equal_intervals'``.
    * - ``slope_distance``
@@ -205,7 +206,8 @@ Additional keyword arguments control each criterion independently:
    * - ``slope_number``
      - Number of slope bands for quantiles; default ``6``.
    * - ``min_slope`` / ``max_slope``
-     - Force the slope range (degrees); defaults ``0`` / ``90``.
+     - Force the slope range (degrees); defaults ``0`` / ``90``. Same warning for the
+       cells outside it.
    * - ``aspect_classes``
      - ``4`` (N, E, S, W; default) or ``8`` (N, NE, E, SE, S, SW, W, NW). The
        sectors are centred on their direction, so N spans 337.5–22.5° with 8
@@ -221,7 +223,7 @@ Additional keyword arguments control each criterion independently:
    * - ``radiation_number``
      - Number of radiation bands for quantiles; default ``5``.
    * - ``min_radiation`` / ``max_radiation``
-     - Force the radiation range.
+     - Force the radiation range. Same warning for the cells outside it.
    * - ``sub_catchments``
      - Path to a vector file of sub-catchment polygons; required when
        ``'sub_catchments'`` is in ``criteria``.
@@ -651,6 +653,13 @@ computed once and saved for reuse.
 * ``steps_per_hour`` — number of solar-angle integration steps per hour; default
   ``4``. Higher values improve accuracy at the cost of computation time.
 * ``with_cast_shadows`` — if ``True`` *(default)*, terrain cast shadows are included.
+* ``n_threads`` — number of threads computing the days in parallel; defaults to the
+  CPUs available. The result does not depend on it.
+* ``implementation`` — ``'auto'`` *(default)* uses the compiled kernel, and the
+  Python (numpy) implementation if the compiled module lacks it; ``'cpp'`` and
+  ``'python'`` force one of them. Their values differ by rounding only (around
+  1e-13 W/m²). The compiled kernel is several times faster (a 25 m DEM of
+  about 250,000 cells, with cast shadows: about 20 s instead of 3 min).
 
 On subsequent runs, reload the saved annual mean raster instead of recomputing:
 
@@ -705,7 +714,9 @@ The catchment must already have a DEM and hydro units defined before this step
   length; default ``False``.
 * ``precision`` — number of decimal places for connectivity fractions; default ``3``.
 
-The result is a ``DataFrame``; save it to CSV for later use:
+The result is a ``DataFrame`` with an ``id`` column (the hydro unit ids) and a
+``connectivity`` column (a dictionary mapping each downstream hydro unit id to its
+share of the outflow); save it to CSV for later use:
 
 .. code-block:: python
 
@@ -716,6 +727,9 @@ When setting up the model, load it into the ``HydroUnits`` object:
 .. code-block:: python
 
    hydro_units.set_connectivity('path/to/connectivity.csv')
+
+The file can have a second header row with the units (``-,-``), as the files written
+by earlier versions do, or not.
 
 or declare the file in a :ref:`project file <project-files-lateral>`
 (``hydro_units.connectivity``).
@@ -1008,12 +1022,22 @@ The method returns a ``DataFrame`` with the normalized thinning profile (columns
 ``dh`` and ``normalized_elevation``) that is passed directly to
 ``compute_lookup_table()`` via the ``observed_dh`` argument.
 
-The lookup table can be inspected via ``glacier_df`` and saved for reuse:
+The glacier profile (``glacier_df``) and the lookup table can be inspected and saved
+for reuse:
 
 .. code-block:: python
 
-   glacier_df.to_csv('path/to/glacier_profile.csv', index=False)
+   hb.preprocessing.save_glacier_table(glacier_df, 'path/to/glacier_profile.csv')
    glacier_evolution.save_as_csv('path/to/output/dir/')
+
+The glacier tables have plain column names (``elevation``, ``glacier_area``,
+``glacier_thickness``, ``hydro_unit_id``, and for the thickness change ``dh`` and
+``normalized_elevation``), with the values in the units of
+``hb.preprocessing.GLACIER_TABLE_UNITS`` (m, m², m). ``save_glacier_table()`` writes a
+second header row with these units. When a profile file is passed to
+``compute_lookup_table(glacier_profile_csv=...)``, the units row is optional: with it,
+the values are converted to the standard units (e.g. an area in km²); without it, they
+must already be in them.
 
 ``save_as_csv()`` writes two files to the specified directory:
 

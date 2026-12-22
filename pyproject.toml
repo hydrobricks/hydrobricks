@@ -53,7 +53,8 @@ test = [
 ]
 dev = [
     "hydrobricks[all]",
-    "pre-commit>=3.4.0"
+    "pre-commit>=3.4.0",
+    "pybind11-stubgen>=3.0"
 ]
 
 [project.scripts]
@@ -69,6 +70,9 @@ package-dir = {"" = "python/src"}
 [tool.setuptools.packages.find]
 where = ["python/src"]
 include = ["hydrobricks*"]
+
+[tool.setuptools.package-data]
+hydrobricks = ["*.pyi"]
 
 [build-system]
 requires = [

@@ -100,7 +100,8 @@ documentation builds on, is shown below:
     )
     forcing.compute_pet(method='Hamon', use=['t', 'lat'], lat=47.3)
 
-    # Obs data
+    # Obs data (in mm/d; for a record in m3/s, add units='m3/s' and
+    # drained_area=hydro_units.get_subbasin_areas()['drained'].max())
     obs = hb.DischargeObservations('1981-01-01', '2020-12-31')
     obs.load_from_csv(
         'path/to/discharge.csv', 

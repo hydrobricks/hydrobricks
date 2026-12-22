@@ -81,7 +81,7 @@ mark_as_advanced(BUILD_TESTING)
 FetchContent_Declare(
     pybind11
     GIT_REPOSITORY https://github.com/pybind/pybind11.git
-    GIT_TAG v3.0.1)
+    GIT_TAG v3.1.0)
 
 # Find packages
 find_package(netCDF CONFIG REQUIRED)
@@ -89,6 +89,7 @@ find_package(Eigen3 CONFIG REQUIRED)
 find_package(yaml-cpp CONFIG REQUIRED)
 find_package(GTest CONFIG REQUIRED)
 find_package(ZLIB REQUIRED)
+find_package(Threads REQUIRED)
 
 # Enable Visual Leak Detector
 if (WIN32)

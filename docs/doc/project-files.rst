@@ -79,10 +79,11 @@ An annotated example
      file: meteo.csv
      time: {column: date, format: "%d/%m/%Y"}
      columns:
-       precipitation: precip(mm/day)
+       precipitation: precip(mm/day)   # unit read from the name, converted
        temperature: temp(C)
        # pet: pet(mm/day)      # provide a PET column, or set forcing.pet below
-     ref_elevation: 1253       # station elevation, for the gradients [m]
+     # units: {temperature: K} # overrides the units of the column names
+     ref_elevation: 1253      # station elevation, for the gradients [m]
      temperature:
        gradient: -0.6          # additive lapse rate per 100 m [°C]
      precipitation:
@@ -96,6 +97,7 @@ An annotated example
      file: discharge.csv
      time: {column: Date, format: "%d/%m/%Y"}
      column: Discharge (mm/d)
+     units: mm                 # default; 'm3/s' is converted with the catchment area
 
    periods:
      calibration: [1981-01-01, 2000-12-31]
@@ -300,6 +302,7 @@ preprocessing, e.g. ``catchment.save_unit_ids_raster()``):
          dim_x: E
          dim_y: N
          apply_data_gradient: true         # needs hydro_units.outline + dem
+         # unit: K                         # overrides the file's 'units'
      pet:
        method: Oudin
        lat: 47.3
@@ -313,6 +316,11 @@ gridded data and applied to the hydro units; this needs the catchment
 a ``pet`` source when given, and computed from the temperature otherwise
 (``lat`` can be omitted when an outline/DEM is provided, as it is then
 derived from the catchment).
+
+The gridded data are converted to the units the model reads (°C, mm per time
+step, ...) from the ``units`` attribute of each netCDF variable, or from
+``unit`` when the file declares none or a wrong one. All forcing values are
+checked for plausibility; see :ref:`forcing units <forcing-units>`.
 
 The gridded files are read lazily at run time, so ``validate`` checks the
 paths, patterns and options, while the data itself (variable names, grid,
@@ -464,6 +472,10 @@ A variable that repeats every year is given by ``day_of_year`` instead of ``time
 and is expanded onto the dates of the dated variables. Those are loaded first
 whatever the order in the file, so a climatology can be declared anywhere in the
 section.
+
+A file in another unit than the model's declares it with ``unit`` (e.g. ``unit: K``
+or ``unit: MJ m-2 d-1``), and the values are converted (see
+:ref:`forcing-units`).
 
 
 .. _project-files-radiation:

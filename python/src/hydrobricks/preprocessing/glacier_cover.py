@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -8,6 +9,7 @@ import pandas as pd
 
 from hydrobricks._exceptions import ConfigurationError, DataError, DependencyError
 from hydrobricks._optional import HAS_PYPROJ, HAS_SHAPELY, gpd
+from hydrobricks._units import Unit, convert_unit, csv_has_units_row, get_unit_enum
 
 if TYPE_CHECKING:
     from hydrobricks.catchment import Catchment
@@ -237,12 +239,149 @@ def initialize_glacier_covers_split_by_elevation(
     )
 
 
+GLACIER_TABLE_UNITS: dict[str, str] = {
+    "band_id": "-",
+    "hydro_unit_id": "-",
+    "elevation": "m",
+    "glacier_area": "m2",
+    "glacier_thickness": "m",
+    "glacier_thickness_old": "m",
+    "glacier_thickness_new": "m",
+    "glacier_thickness_diff": "m",
+    "dh": "-",
+    "normalized_elevation": "-",
+}
+"""The unit of each known column of the glacier tables (profile and thickness
+change). In memory the columns have plain names and hold values in these units."""
+
+
+def flatten_glacier_table(df: pd.DataFrame, warn: bool = True) -> pd.DataFrame:
+    """
+    Return a glacier table with plain column names, in the standard units.
+
+    A table whose columns are (name, unit) pairs, as read from a CSV file with two
+    header rows or as built by hydrobricks before v0.9.8, has its known columns
+    converted to the units of :data:`GLACIER_TABLE_UNITS` and its column names
+    reduced to the names. A table with plain names is returned as a copy.
+
+    Parameters
+    ----------
+    df
+        The glacier table.
+    warn
+        Whether to warn that (name, unit) columns are deprecated in memory. Off for
+        tables read from a file, where the second header row holds the units.
+
+    Returns
+    -------
+    pd.DataFrame
+        A copy of the table with plain column names.
+
+    Raises
+    ------
+    DataError
+        If a known column is in a unit that cannot be converted to its standard one.
+    """
+    labels = list(df.columns)
+    if not any(isinstance(label, tuple) for label in labels):
+        return df.copy()
+
+    if warn:
+        warnings.warn(
+            "Glacier tables with (name, unit) columns are deprecated: use plain "
+            "column names, with the values in the units of GLACIER_TABLE_UNITS.",
+            DeprecationWarning,
+            stacklevel=3,
+        )
+
+    flat = {}
+    for position, label in enumerate(labels):
+        name, unit = label if isinstance(label, tuple) else (label, None)
+        values = df.iloc[:, position]
+        standard = GLACIER_TABLE_UNITS.get(name)
+        if standard is not None and unit is not None and standard != "-":
+            try:
+                unit_enum = get_unit_enum(str(unit))
+                # No unit given: the values are in the standard unit.
+                if unit_enum not in (Unit.NO_UNIT, get_unit_enum(standard)):
+                    values = convert_unit(values.astype(float), unit_enum, standard)
+            except DataError as error:
+                raise DataError(
+                    f'The glacier column "{name}" is given in {unit}, which '
+                    f"cannot be converted to {standard}.",
+                    data_type="glacier",
+                    reason="Unsupported unit",
+                ) from error
+        flat[name] = values.to_numpy()
+    return pd.DataFrame(flat, index=df.index)
+
+
+def read_glacier_table(path: str | Path) -> pd.DataFrame:
+    """
+    Read a glacier table (profile or thickness change) from a CSV file.
+
+    The file has a header row with the column names, optionally followed by a row
+    with their units. Without the units row, the values must be in the units of
+    :data:`GLACIER_TABLE_UNITS`; with it, they are converted to them.
+
+    Parameters
+    ----------
+    path
+        Path to the CSV file.
+
+    Returns
+    -------
+    pd.DataFrame
+        The table, with plain column names.
+    """
+    if csv_has_units_row(path):
+        return flatten_glacier_table(pd.read_csv(path, header=[0, 1]), warn=False)
+    return pd.read_csv(path)
+
+
+def glacier_table_with_units(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Return a copy of a glacier table with (name, unit) columns.
+
+    Columns that are not in :data:`GLACIER_TABLE_UNITS` get the unit "-".
+
+    Parameters
+    ----------
+    df
+        The glacier table, with plain column names.
+
+    Returns
+    -------
+    pd.DataFrame
+        The table with two-level columns, as written to CSV files.
+    """
+    table = df.copy()
+    table.columns = pd.MultiIndex.from_tuples(
+        [(name, GLACIER_TABLE_UNITS.get(name, "-")) for name in df.columns]
+    )
+    return table
+
+
+def save_glacier_table(df: pd.DataFrame, path: str | Path) -> None:
+    """
+    Save a glacier table to a CSV file, with a header row for the units.
+
+    Parameters
+    ----------
+    df
+        The glacier table, with plain column names.
+    path
+        Path to the CSV file.
+    """
+    glacier_table_with_units(df).to_csv(path, index=False)
+
+
 def initialize_glacier_cover(
     catchment: Catchment, glacier_df: pd.DataFrame, land_cover: str | None = None
 ) -> None:
     """Initialize the glacier cover of each hydro unit from per-unit glacier areas.
 
-    Aggregates ``glacier_df`` (with ``(hydro_unit_id, -)`` and ``(glacier_area, m2)``
+    Aggregates ``glacier_df`` (with ``hydro_unit_id`` and ``glacier_area`` [m2]
     columns) per hydro unit and sets the ``land_cover`` fractions on the catchment,
     so the glacier land cover starts with its actual area. When ``land_cover`` is
     None, the (single) land cover of type ``glacier`` is detected from the catchment.
@@ -252,19 +391,20 @@ def initialize_glacier_cover(
     catchment
         The (already discretized) catchment object.
     glacier_df
-        DataFrame with ``(hydro_unit_id, -)`` and ``(glacier_area, m2)`` columns
-        giving the glacier area of each hydro unit.
+        DataFrame with ``hydro_unit_id`` and ``glacier_area`` [m2] columns giving
+        the glacier area of each hydro unit.
     land_cover
         Name of the glacier land cover to initialize. If None (default), the single
         land cover of type 'glacier' is detected from the catchment.
     """
     if land_cover is None:
         land_cover = detect_glacier_cover(catchment)
+    glacier_df = flatten_glacier_table(glacier_df)
     areas = (
         pd.DataFrame(
             {
-                "hydro_unit": glacier_df[("hydro_unit_id", "-")].to_numpy(),
-                "area": glacier_df[("glacier_area", "m2")].to_numpy(),
+                "hydro_unit": glacier_df["hydro_unit_id"].to_numpy(),
+                "area": glacier_df["glacier_area"].to_numpy(),
             }
         )
         .groupby("hydro_unit", as_index=False)["area"]
@@ -315,8 +455,8 @@ def _glacier_area_per_unit(
 ) -> pd.DataFrame:
     """Compute the glacier area of each hydro unit from a glacier mask.
 
-    Returns a DataFrame with ``(hydro_unit_id, -)`` and ``(glacier_area, m2)``
-    columns, as expected by ``initialize_glacier_cover``.
+    Returns a DataFrame with ``hydro_unit_id`` and ``glacier_area`` [m2] columns,
+    as expected by ``initialize_glacier_cover``.
     """
     px_area = catchment.get_dem_pixel_area()
 
@@ -329,7 +469,7 @@ def _glacier_area_per_unit(
         area = np.count_nonzero(mask_unit) * px_area
         rows.append([unit_id, area])
 
-    return pd.DataFrame(rows, columns=[("hydro_unit_id", "-"), ("glacier_area", "m2")])
+    return pd.DataFrame(rows, columns=["hydro_unit_id", "glacier_area"])
 
 
 def _simplify_df_geometries(df: gpd.GeoDataFrame) -> gpd.GeoDataFrame:

@@ -879,14 +879,17 @@ class Catchment:
         res_elevation_max = []
         res_slope = []
         res_aspect = []
-        res_lat = []
-        res_lon = []
 
-        for _, unit_id in enumerate(unit_ids):
-            mask_unit = self.map_unit_ids == unit_id
+        # The cells of each unit, as (rows, cols) indices: they select the same
+        # values, in the same order, as a boolean mask of the unit would.
+        cells, starts, ends = self._group_cells_by_unit(unit_ids)
+        shape = self.map_unit_ids.shape
+
+        for start, end in zip(starts, ends):
+            mask_unit = np.unravel_index(cells[start:end], shape)
 
             # Compute the area of the unit
-            n_cells = np.count_nonzero(mask_unit)
+            n_cells = int(end - start)
             res_area.append(round(n_cells * self.dem.res[0] * self.dem.res[1], 2))
 
             # Compute the mean elevation of the unit
@@ -908,10 +911,8 @@ class Catchment:
             res_slope.append(self.topography.extract_unit_mean_slope(mask_unit))
             res_aspect.append(self.topography.extract_unit_mean_aspect(mask_unit))
 
-            # Calculate the mean unit coordinates in lat/lon
-            lat, lon = self.extract_unit_mean_lat_lon(mask_unit)
-            res_lat.append(lat)
-            res_lon.append(lon)
+        # Calculate the mean unit coordinates in lat/lon
+        res_lat, res_lon = self._extract_units_mean_lat_lon(unit_ids)
 
         if not self.hydro_units.has("elevation"):
             self.hydro_units.add_property("elevation", res_elevation, "m")
@@ -1442,6 +1443,73 @@ class Catchment:
         mean_lon, mean_lat = transformer.transform(mean_x, mean_y)
 
         return mean_lat, mean_lon
+
+    def _extract_units_mean_lat_lon(
+        self, unit_ids: list | np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """
+        Extract the mean latitude and longitude of every hydro unit at once.
+
+        Gives the same values as :meth:`extract_unit_mean_lat_lon` called per
+        unit: each unit's cells are averaged in the same (row-major) order.
+
+        Parameters
+        ----------
+        unit_ids
+            The hydro unit ids.
+
+        Returns
+        -------
+        tuple[np.ndarray, np.ndarray]
+            The mean latitudes and longitudes in degrees, in the order of unit_ids.
+        """
+        cells, starts, ends = self._group_cells_by_unit(unit_ids)
+        rows, cols = np.divmod(cells, self.map_unit_ids.shape[1])
+        xs, ys = rasterio.transform.xy(self.dem.transform, rows, cols)
+        xs = np.asarray(xs, dtype=np.float64)
+        ys = np.asarray(ys, dtype=np.float64)
+
+        mean_x = np.full(len(unit_ids), np.nan)
+        mean_y = np.full(len(unit_ids), np.nan)
+        for k, (start, end) in enumerate(zip(starts, ends)):
+            if end > start:
+                mean_x[k] = np.nanmean(xs[start:end].copy())
+                mean_y[k] = np.nanmean(ys[start:end].copy())
+
+        transformer = pyproj.Transformer.from_crs(self.crs, 4326, always_xy=True)
+        mean_lon, mean_lat = transformer.transform(mean_x, mean_y)
+
+        return np.asarray(mean_lat), np.asarray(mean_lon)
+
+    def _group_cells_by_unit(
+        self, unit_ids: list | np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """
+        Group the cells of the unit map by hydro unit.
+
+        Parameters
+        ----------
+        unit_ids
+            The hydro unit ids.
+
+        Returns
+        -------
+        tuple[np.ndarray, np.ndarray, np.ndarray]
+            The flat indices of the cells of the units, grouped by unit and in
+            row-major order within each unit, and for each unit of unit_ids the
+            start and end of its cells in that array (equal for a unit without
+            cells).
+        """
+        unit_ids = np.asarray(unit_ids)
+        units = np.asarray(self.map_unit_ids).ravel()
+
+        cells = np.flatnonzero(np.isin(units, unit_ids))
+        cells = cells[np.argsort(units[cells], kind="stable")]
+        sorted_units = units[cells]
+        starts = np.searchsorted(sorted_units, unit_ids, side="left")
+        ends = np.searchsorted(sorted_units, unit_ids, side="right")
+
+        return cells, starts, ends
 
     def _extract_area(self, outline: str | Path | None) -> None:
         """

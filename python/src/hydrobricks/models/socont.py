@@ -15,9 +15,14 @@ SOIL_PERCOLATION_PROCESSES = ("percolation:constant", "percolation:power_law")
 SLOW_OUTFLOW_PROCESSES = ("outflow:linear", "outflow:power_law")
 ROUTING_PROCESSES = ("routing:hbv",)
 #: Options pinned by each preset. 'original' is the published model (Schaefli et
-#: al., 2005), whatever the defaults become; 'hydrobricks' keeps the defaults.
+#: al., 2005), whatever the defaults become; 'hydrobricks' keeps the defaults;
+#: 'low_flows' adds a groundwater layer (see PRESET_PARAMETERS for its ranges).
 PRESETS = {
     "hydrobricks": {},
+    "low_flows": {
+        "soil_storage_nb": 2,
+        "percolation_process": "percolation:power_law",
+    },
     "original": {
         "soil_storage_nb": 1,
         "surface_runoff": "socont_runoff",
@@ -29,6 +34,25 @@ PRESETS = {
         "snow_sublimation_process": None,
         "glacier_infinite_storage": True,
         "glacier_module": "gsm",
+    },
+}
+#: Parameter ranges and starting values of each preset, over the model's own.
+#: 'low_flows' is the best of a screening of Socont structures and objectives on
+#: four Swiss catchments (HydroMIP, 2026), calibrated on the mean of the KGE on q
+#: and on q^0.2: a narrower lp and A keep the ET and the storage plausible once the
+#: low flows weigh in the objective.
+PRESET_PARAMETERS = {
+    "low_flows": {
+        "ranges": {
+            "slow_reservoir:capacity": (50.0, 1000.0),
+            "slow_reservoir:lp": (0.4, 1.0),
+            "slow_reservoir_2:response_factor": (0.0005, 0.1),
+        },
+        "defaults": {
+            "slow_reservoir:capacity": 200.0,
+            "slow_reservoir:lp": 0.7,
+            "slow_reservoir_2:response_factor": 0.01,
+        },
     },
 }
 
@@ -82,12 +106,18 @@ class Socont(Model):
     Options
     -------
     preset : str
-        'hydrobricks' (default) or 'original'. 'original' sets the options below
-        to the published model: one slow reservoir, the kinematic-wave quick flow,
-        the Socont evapotranspiration and infiltration, the degree-day melt and the
-        GSM glacier module, without snow redistribution or sublimation. Options
-        given explicitly still apply, with a warning when they depart from the
-        original. The rain/snow split is not pinned.
+        'hydrobricks' (default), 'original' or 'low_flows'. 'original' sets the
+        options below to the published model: one slow reservoir, the
+        kinematic-wave quick flow, the Socont evapotranspiration and infiltration,
+        the degree-day melt and the GSM glacier module, without snow redistribution
+        or sublimation. The rain/snow split is not pinned. 'low_flows' adds a
+        groundwater layer fed by a power-law percolation (``soil_storage_nb=2``,
+        ``percolation_process='percolation:power_law'``) and narrows ``A`` to
+        [50, 1000], ``lp`` to [0.4, 1] and ``k_slow_2`` to [0.0005, 0.1]. It is
+        meant for a calibration that scores the low flows too, e.g. the mean KGE
+        on q and q^0.2 (``transform=['none', 'power(0.2)']``); on the KGE of q
+        alone, its two extra parameters bring nothing. Options given explicitly
+        still apply, with a warning when they depart from the preset.
     soil_storage_nb : int
         Number of slow soil reservoirs, 1 (default) or 2. With 2, a percolation
         feeds a second linear soil layer.
@@ -451,9 +481,17 @@ class Socont(Model):
             "slow_reservoir:lp": (0.1, 1.0),
             "r_snow": (0.001, 0.03),
         }
+        if self.options["preset"] != "original":
+            # Below 0.001 1/d (a time constant of ~3 years), the slow reservoir
+            # becomes a near-closed store that hides water: the calibrations of 4
+            # Swiss catchments went there to fix the volumes and lost in validation.
+            self.parameter_ranges["slow_reservoir:response_factor"] = (0.001, None)
         self.parameter_defaults = {
             "slow_reservoir:lp": 0.5,
         }
+        preset = PRESET_PARAMETERS.get(self.options["preset"], {})
+        self.parameter_ranges.update(preset.get("ranges", {}))
+        self.parameter_defaults.update(preset.get("defaults", {}))
         self.parameter_transforms = {
             # A log up to a constant: the same scale as the response factor's
             # default, expressed in the reference's units.

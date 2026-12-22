@@ -272,6 +272,44 @@ def test_extract_glacier_cover_evolution_raster(
     assert changes_sum.iloc[5] == pytest.approx(catchment_gletsch.area, rel=0.001)
 
 
+def test_extract_glacier_cover_evolution_outlines_in_wgs84(
+    catchment_gletsch: hb.Catchment, changes_data: list[str], tmp_path: Path
+):
+    """Glacier outlines in EPSG:4326 give the same areas as in the catchment CRS.
+
+    The outlines are reprojected to the catchment CRS before they are rasterized; a
+    project once reported outlines in EPSG:4326 to fail (PR #330, 2025).
+    """
+    import geopandas as gpd
+
+    files, times = changes_data
+    wgs84_files = []
+    for file in files:
+        target = tmp_path / Path(file).name
+        outlines = gpd.read_file(file)
+        assert outlines.crs.to_epsg() != 4326
+        outlines.to_crs(4326).to_file(target)
+        wgs84_files.append(str(target))
+
+    def extract(glacier_files):
+        _, dfs = actions.ActionLandCoverChange.create_action_for_glaciers(
+            catchment_gletsch,
+            times,
+            glacier_files,
+            with_debris=False,
+            method="raster",
+            interpolate_yearly=False,
+        )
+        return [df.drop(columns="hydro_unit").to_numpy(dtype=float) for df in dfs]
+
+    reference = extract(files)
+    reprojected = extract(wgs84_files)
+
+    assert len(reprojected) == len(reference) == 2
+    for ref, new in zip(reference, reprojected):
+        np.testing.assert_allclose(new, ref, rtol=1e-6)
+
+
 def test_extract_glacier_cover_evolution_vector(
     catchment_gletsch: hb.Catchment, changes_data: list[str]
 ):

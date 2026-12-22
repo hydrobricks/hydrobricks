@@ -473,11 +473,12 @@ def test_gridded_forcing_cache_populated_and_reused(tmp_path):
     assert project.forcing.cache_dir == Path(tmp_path) / "cache"
     discharge = project.run()
 
-    # All three variables read the same source with the same options, so they
-    # share a single cache entry (the key covers source + options, not the
-    # target variable).
+    # All three variables read the same source with the same options. The key
+    # covers the source, the options and the unit the data are converted to, so
+    # precipitation and PET (mm per time step) share an entry and the
+    # temperature (°C) has its own.
     cache_files = sorted((Path(tmp_path) / "cache").glob("forcing_regrid_*.csv"))
-    assert len(cache_files) == 1
+    assert len(cache_files) == 2
 
     project2 = hb.load_project(gridded_config(tmp_path), base_dir=SITTER_DIR)
     discharge2 = project2.run()

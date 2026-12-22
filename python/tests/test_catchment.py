@@ -315,6 +315,50 @@ def test_discretize_by_aspect_rejects_other_class_counts():
         )
 
 
+@pytest.mark.parametrize("criterion", ["elevation", "slope", "radiation"])
+def test_discretize_by_quantiles_conserves_the_area(criterion):
+    """The cells at the maximum belong to the last band: the upper edge of the
+    bands is exclusive, so they used to be left out of the hydro units."""
+    if not has_required_packages():
+        return
+    catchment = hb.Catchment(SITTER_OUTLINE)
+    catchment.extract_dem(SITTER_DEM)
+    if criterion == "radiation":
+        # Any field with a value in every cell will do.
+        catchment.solar_radiation.mean_annual_radiation = catchment.dem_data / 10
+    catchment.discretize_by(
+        criteria=[criterion],
+        **{f"{criterion}_method": "quantiles", f"{criterion}_number": 4},
+    )
+
+    inside = ~np.isnan(catchment.dem_data)
+    assert len(catchment.hydro_units.hydro_units) == 4
+    assert np.all(catchment.map_unit_ids[inside] > 0)
+
+
+def test_discretize_by_warns_about_cells_outside_the_limits(caplog):
+    """Cells beyond fixed limits belong to no hydro unit: it must not be silent."""
+    if not has_required_packages():
+        return
+    catchment = hb.Catchment(SITTER_OUTLINE)
+    catchment.extract_dem(SITTER_DEM)
+    with caplog.at_level(logging.WARNING):
+        catchment.discretize_by(["elevation"], elevation_distance=100)
+    assert "belong to no hydro unit" not in caplog.text
+
+    with caplog.at_level(logging.WARNING):
+        catchment = hb.Catchment(SITTER_OUTLINE)
+        catchment.extract_dem(SITTER_DEM)
+        catchment.discretize_by(
+            ["elevation"], elevation_distance=100, max_elevation=1500
+        )
+    n_outside = np.count_nonzero(catchment.dem_data >= 1500)
+    assert n_outside > 0
+    assert f"{n_outside} cells" in caplog.text
+    assert "belong to no hydro unit" in caplog.text
+    assert "'max_elevation'" in caplog.text
+
+
 def test_solar_declination_jan():
     res = math.radians(-22.019)  # From https://www.suncalc.org/
     assert hb.Catchment.get_solar_declination_rad(10) == pytest.approx(res, abs=0.001)
@@ -526,10 +570,11 @@ def test_single_connectivity_on_elevation_bands():
 
     df = catchment.calculate_connectivity(mode="single", force_connectivity=False)
 
-    assert df.loc[df[("id", "-")] == 1, ("connectivity", "-")][0] == {}
+    assert list(df.columns) == ["id", "connectivity"]
+    assert df.loc[df["id"] == 1, "connectivity"][0] == {}
 
     for i in range(2, 19):
-        keys = df.loc[df[("id", "-")] == i, ("connectivity", "-")].values[0].keys()
+        keys = df.loc[df["id"] == i, "connectivity"].values[0].keys()
         key = list(keys)[0]
         assert key == i - 1
 
@@ -544,6 +589,89 @@ def test_connectivity_on_discontinuous_hydro_units():
     df = catchment.calculate_connectivity(mode="multiple", force_connectivity=True)
 
     assert df.empty is False
+
+
+@pytest.mark.filterwarnings("ignore:`in1d` is deprecated:DeprecationWarning")
+@pytest.mark.parametrize("site", ["sitter", "rhone"])
+def test_within_unit_flow_accumulation_matches_per_unit_pysheds_runs(site):
+    from hydrobricks._optional import pyshedsGrid
+    from hydrobricks.preprocessing.catchment_connectivity import (
+        _within_unit_flow_accumulation,
+    )
+
+    if site == "sitter":
+        catchment = _discretize_sitter()
+    else:
+        catchment = hb.Catchment(RHONE_OUTLINE)
+        catchment.extract_dem(RHONE_DEM)
+        catchment.load_hydro_units_from_csv(RHONE_HUS)
+        catchment.load_unit_ids_from_raster(RHONE_UIDS)
+
+    grid = pyshedsGrid.from_raster(catchment.dem.files[0])
+    dem = grid.read_raster(catchment.dem.files[0])
+    dem = grid.resolve_flats(grid.fill_depressions(grid.fill_pits(dem)))
+    flow_dir = grid.flowdir(dem, routing="d8", nodata_out=np.int64(0))
+    unit_ids = catchment.hydro_units.get("id")
+
+    # The former implementation: one masked pysheds accumulation per unit.
+    expected = np.zeros(catchment.map_unit_ids.shape)
+    for unit_id in unit_ids:
+        acc = grid.accumulation(
+            flow_dir,
+            mask=catchment.map_unit_ids == unit_id,
+            routing="d8",
+            nodata_out=np.float64(0),
+        )
+        expected = np.maximum(expected, acc.view(np.ndarray))
+
+    result = _within_unit_flow_accumulation(
+        np.asarray(flow_dir.view(np.ndarray), dtype=np.int64),
+        catchment.map_unit_ids,
+        np.asarray(unit_ids),
+    )
+
+    np.testing.assert_array_equal(result, expected)
+
+
+def test_units_mean_lat_lon_match_the_per_unit_values():
+    catchment = _discretize_sitter()
+    unit_ids = catchment.hydro_units.get("id").tolist()
+
+    lat, lon = catchment._extract_units_mean_lat_lon(unit_ids)
+
+    expected = [
+        catchment.extract_unit_mean_lat_lon(catchment.map_unit_ids == unit_id)
+        for unit_id in unit_ids
+    ]
+    np.testing.assert_array_equal(lat, [value[0] for value in expected])
+    np.testing.assert_array_equal(lon, [value[1] for value in expected])
+
+
+def test_unit_attributes_match_the_values_of_a_mask_per_unit():
+    catchment = _discretize_sitter()
+    for name in ("elevation", "elevation_min", "elevation_max"):
+        catchment.hydro_units.remove_property(name)
+    catchment.get_hydro_units_attributes()
+
+    topography = catchment.topography
+    cell_area = catchment.dem.res[0] * catchment.dem.res[1]
+    extractors = {
+        "area": lambda mask: round(np.count_nonzero(mask) * cell_area, 2),
+        "elevation": topography.extract_unit_mean_elevation,
+        "elevation_min": topography.extract_unit_min_elevation,
+        "elevation_max": topography.extract_unit_max_elevation,
+        "elevation_mean": topography.extract_unit_mean_elevation,
+        "slope": topography.extract_unit_mean_slope,
+        "aspect": topography.extract_unit_mean_aspect,
+    }
+    masks = [
+        catchment.map_unit_ids == unit_id for unit_id in catchment.hydro_units.get("id")
+    ]
+    for name, extract in extractors.items():
+        expected = [extract(mask) for mask in masks]
+        np.testing.assert_array_equal(
+            catchment.hydro_units.get(name), expected, err_msg=name
+        )
 
 
 def _discretize_sitter(**kwargs) -> "hb.Catchment":
@@ -761,6 +889,27 @@ def test_split_units_connectivity():
         0,
         0,
     ]
+
+
+def test_split_units_nested_in_another_unit_and_without_cells():
+    if not hb.HAS_SCIPY:
+        return
+    # Unit 2 lies within the bounding box of unit 1, and unit 3 has no cell.
+    nested = np.array(
+        [[1, 1, 1, 1], [1, 2, 0, 1], [1, 0, 2, 1], [0, 0, 0, 1]], dtype=float
+    )
+    splitter = _splitter()
+
+    new_map, origins = splitter._split_discontinuous_units(nested, 3, connectivity=8)
+    assert np.array_equal(new_map, nested)
+    assert origins == [0, 1, 2]
+
+    # With 4-connectivity, the two cells of unit 2 are two patches.
+    new_map, origins = splitter._split_discontinuous_units(nested, 3, connectivity=4)
+    assert np.array_equal(
+        new_map, [[1, 1, 1, 1], [1, 2, 0, 1], [1, 0, 3, 1], [0, 0, 0, 1]]
+    )
+    assert origins == [0, 1, 1, 2]
 
 
 # Unit 3 is a single cell sharing three edges with unit 1 and one with unit 2.
@@ -1035,3 +1184,121 @@ def test_extract_soil_properties_feeds_the_prevah_tables():
         assert hydro_units.has("kwper")
         # A uniform conductivity gives no spatial contrast: KWPER is 1 everywhere.
         assert np.all(column("kwper") == pytest.approx(1.0))
+
+
+def _small_tile_daily_radiation(out_dir, **kwargs):
+    xr = pytest.importorskip("xarray")
+    catchment = hb.Catchment()
+    catchment.extract_dem(FILES_DIR / ".." / "others" / "dem_small_tile.tif")
+    out_dir.mkdir()
+    catchment.calculate_daily_potential_radiation(str(out_dir), **kwargs)
+    with xr.open_dataset(out_dir / "daily_potential_radiation.nc") as nc:
+        return nc["radiation"].to_numpy()
+
+
+@pytest.mark.parametrize("implementation", ["cpp", "python"])
+def test_radiation_does_not_depend_on_the_number_of_threads(tmp_path, implementation):
+    results = [
+        _small_tile_daily_radiation(
+            tmp_path / f"threads_{n_threads}",
+            with_cast_shadows=True,
+            n_threads=n_threads,
+            implementation=implementation,
+        )
+        for n_threads in (1, 4)
+    ]
+    np.testing.assert_array_equal(results[0], results[1])
+
+
+@pytest.mark.parametrize("with_cast_shadows", [True, False])
+def test_radiation_compiled_kernel_matches_the_python_implementation(
+    tmp_path, with_cast_shadows
+):
+    cpp, python = (
+        _small_tile_daily_radiation(
+            tmp_path / implementation,
+            with_cast_shadows=with_cast_shadows,
+            implementation=implementation,
+        )
+        for implementation in ("cpp", "python")
+    )
+    np.testing.assert_array_equal(np.isnan(cpp), np.isnan(python))
+    # Same operations: only the rounding of the cosine may differ by platform.
+    np.testing.assert_allclose(cpp, python, rtol=0, atol=1e-9)
+    assert np.nansum(python) > 0
+
+
+def test_radiation_falls_back_to_python_without_the_compiled_kernel(
+    tmp_path, monkeypatch
+):
+    from hydrobricks.preprocessing import potential_solar_radiation as module
+
+    reference = _small_tile_daily_radiation(
+        tmp_path / "python", with_cast_shadows=False, implementation="python"
+    )
+    monkeypatch.delattr(module._hydrobricks, "compute_daily_potential_radiation_sums")
+    fallback = _small_tile_daily_radiation(tmp_path / "auto", with_cast_shadows=False)
+    np.testing.assert_array_equal(fallback, reference)
+    with pytest.raises(hb.ConfigurationError, match="no potential radiation kernel"):
+        _small_tile_daily_radiation(
+            tmp_path / "cpp", with_cast_shadows=False, implementation="cpp"
+        )
+
+
+def test_radiation_rejects_an_unknown_implementation(tmp_path):
+    with pytest.raises(hb.ConfigurationError, match="Unknown implementation"):
+        _small_tile_daily_radiation(tmp_path / "out", implementation="fortran")
+
+
+def test_compiled_cast_shadows_match_the_python_ones():
+    import rasterio
+
+    from hydrobricks import _hydrobricks
+    from hydrobricks._constants import TO_RAD
+    from hydrobricks.preprocessing.potential_solar_radiation import (
+        PotentialSolarRadiation,
+    )
+
+    dem_path = FILES_DIR / ".." / "others" / "dem_small_tile.tif"
+    with rasterio.open(dem_path) as dem:
+        dem_array = dem.read(1)
+        pixel_size = abs(dem.res[0])
+    masked = dem_array.copy()
+    masked[:3, :] = np.nan  # Some cells outside the catchment.
+    # Two sun positions in each octant.
+    for azimuth in np.linspace(-170, 170, 16):
+        for zenith in (40.0, 75.0):
+            octant, angle = PotentialSolarRadiation._shadow_ray_geometry(azimuth)
+            compiled = _hydrobricks.compute_cast_shadows(
+                dem_array,
+                masked,
+                float(pixel_size),
+                np.tan(zenith * TO_RAD),
+                angle,
+                octant,
+            )
+            python = PotentialSolarRadiation._cast_shadows(
+                dem_array, pixel_size, masked, zenith, azimuth
+            )
+            np.testing.assert_array_equal(compiled, python, err_msg=f"{azimuth}")
+
+
+def test_public_cast_shadows_match_the_internal_computation():
+    import rasterio
+
+    from hydrobricks.preprocessing.potential_solar_radiation import (
+        PotentialSolarRadiation,
+    )
+
+    dem_path = FILES_DIR / ".." / "others" / "dem_small_tile.tif"
+    with rasterio.open(dem_path) as dem:
+        dem_array = dem.read(1).astype(float)
+        for zenith, azimuth in ((60.0, -100.0), (45.0, 10.0), (70.0, 150.0)):
+            public = hb.Catchment.calculate_cast_shadows(
+                dem, dem_array, zenith, azimuth
+            )
+            internal = PotentialSolarRadiation._cast_shadows(
+                dem.read(1), abs(dem.res[0]), dem_array, zenith, azimuth
+            )
+            np.testing.assert_array_equal(public, internal)
+            assert np.nansum(public) > 0  # some shadows at these sun positions

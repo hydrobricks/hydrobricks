@@ -493,7 +493,7 @@ the whole calibration period instead of trimming its start:
    <https://hydroerr.readthedocs.io/en/stable/list_of_metrics.html>`_ metric name, plus
    ``'kge_np'`` (alias ``'kge_non_parametric'``) for the non-parametric Kling-Gupta
    Efficiency (:cite:t:`Pool2018`). When ``obj_func`` is omitted, the non-parametric KGE
-   is used by default. It is computed via the optional SPOTPY dependency.
+   is used by default.
 
 A ``transform`` argument shifts the discharge objective's emphasis across the flow
 regime — e.g. towards low flows, using a power or log transform (see

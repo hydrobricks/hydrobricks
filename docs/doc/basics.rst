@@ -634,7 +634,7 @@ Any metric from their
 `full list <https://hydroerr.readthedocs.io/en/stable/list_of_metrics.html>`_
 can be used by passing its function name as a string. In addition, ``'kge_np'``
 (alias ``'kge_non_parametric'``) selects the non-parametric Kling-Gupta Efficiency
-(:cite:t:`Pool2018`), which is computed via the optional SPOTPY dependency.
+(:cite:t:`Pool2018`).
 
 ``eval()`` also accepts a ``period`` to score a date slice of the simulation
 only (e.g. a validation period), and a whole simulation can be scored on

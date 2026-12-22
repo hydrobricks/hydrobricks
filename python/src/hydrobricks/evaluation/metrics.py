@@ -35,9 +35,8 @@ _ERROR_METRICS = frozenset(
 
 # Skill metrics computed by hydrobricks itself rather than looked up in HydroErr.
 # Mapped to their computing helper by :func:`evaluate`. The non-parametric KGE
-# (Pool et al., 2018) is not provided by HydroErr, so it is routed to SPOTPY's
-# implementation (the same one used as the calibration default). Both names map to
-# the same score.
+# (Pool et al., 2018), also the calibration default, is not provided by HydroErr.
+# Both names map to the same score.
 _KGE_NP_NAMES = frozenset({"kge_np", "kge_non_parametric"})
 
 
@@ -46,28 +45,38 @@ def is_error_metric(metric: str) -> bool:
     return metric.lower() in _ERROR_METRICS
 
 
+def _average_ranks(values: np.ndarray) -> np.ndarray:
+    """Ranks from 1 to n, tied values sharing their mean rank."""
+    _, inverse, counts = np.unique(values, return_inverse=True, return_counts=True)
+    last_ranks = np.cumsum(counts)
+    return (last_ranks - (counts - 1) / 2)[inverse]
+
+
 def _kge_non_parametric(simulation: np.ndarray, observation: np.ndarray) -> float:
-    """Non-parametric Kling-Gupta Efficiency (Pool et al., 2018) via SPOTPY.
+    """Non-parametric Kling-Gupta Efficiency (Pool et al., 2018).
 
-    HydroErr does not provide this variant, so it is delegated to
-    ``spotpy.objectivefunctions.kge_non_parametric`` (the same function used as the
-    :class:`~hydrobricks.trainer.SpotpySetup` default objective). SPOTPY is an optional
-    dependency; a clear error is raised when it is missing.
+    The Euclidean distance to the ideal point of the Spearman rank correlation, the
+    variability term ``1 - 0.5 * sum(|FDC_sim - FDC_obs|)`` (the flow duration curves
+    being normalized by the total flow) and the ratio of the means. Time steps with a
+    missing value in either series are ignored.
 
-    Note the argument order: SPOTPY expects ``kge_non_parametric(evaluation,
-    simulation)``, i.e. ``(observation, simulation)`` — the reverse of the HydroErr
-    convention used elsewhere in this module.
+    Not delegated to ``spotpy.objectivefunctions.kge_non_parametric``, which (as of
+    SPOTPY 1.6.6) averages the differences between the flow duration curves instead
+    of summing them: its variability term is always close to 1.
     """
-    from hydrobricks._optional import HAS_SPOTPY, spotpy
+    simulation = np.asarray(simulation, dtype=float)
+    observation = np.asarray(observation, dtype=float)
+    valid = np.isfinite(simulation) & np.isfinite(observation)
+    simulation, observation = simulation[valid], observation[valid]
 
-    if not HAS_SPOTPY:
-        raise ImportError(
-            "The 'kge_np' (non-parametric KGE) metric requires the optional 'spotpy' "
-            "package. Install it with 'pip install hydrobricks[all]' or "
-            "'pip install spotpy'."
-        )
+    correlation = np.corrcoef(_average_ranks(simulation), _average_ranks(observation))
+    r = correlation[0, 1]
+    fdc_sim = np.sort(simulation) / simulation.sum()
+    fdc_obs = np.sort(observation) / observation.sum()
+    alpha = 1 - 0.5 * np.abs(fdc_sim - fdc_obs).sum()
+    beta = simulation.mean() / observation.mean()
 
-    return spotpy.objectivefunctions.kge_non_parametric(observation, simulation)
+    return float(1 - np.sqrt((r - 1) ** 2 + (alpha - 1) ** 2 + (beta - 1) ** 2))
 
 
 def evaluate(
@@ -90,8 +99,7 @@ def evaluate(
         The abbreviation of the function as defined in HydroErr
         (https://hydroerr.readthedocs.io/en/stable/list_of_metrics.html)
         Examples: nse, kge_2012, ... In addition, ``'kge_np'`` (alias
-        ``'kge_non_parametric'``) selects the non-parametric KGE (Pool et al., 2018),
-        which is computed via the optional SPOTPY dependency.
+        ``'kge_non_parametric'``) selects the non-parametric KGE (Pool et al., 2018).
     transform
         Optional discharge transformation applied to both series before computing
         the metric, to shift its emphasis (e.g. towards low flows). Anything

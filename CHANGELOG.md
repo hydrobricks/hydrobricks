@@ -39,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The non-parametric KGE (`kge_np`, also the objective used when none is given) ignored errors in the flow variability: SPOTPY's implementation averages the differences between the flow duration curves where Pool et al. (2018) sum them, so this term was always close to 1 and damped flows were not penalized. It is now computed by hydrobricks, as published, ignores missing values (which gave NaN) and no longer needs SPOTPY. The `kge_np` scores change, and so do the calibrations on it.
 - Building the extension with pip could use another Python than the running one (the highest version installed): `setup.py` passed the interpreter under a name CMake ignores. `PYBIND11_PYTHON_ROOT` is no longer needed for this.
 - Compiled module: `ModelHydro.add_action()` keeps the action alive (the model was left with a dangling pointer if the caller dropped it) and rejects `None`; `ModelHydro.add_time_series()`, which always raised an error, works; `LogNull` can be used in a `with` block and restores the previous log level instead of always the standard one.
 - The check of the incidence-angle cosine in the potential radiation raised a `TypeError` (wrong keyword arguments) instead of its `ConfigurationError`.

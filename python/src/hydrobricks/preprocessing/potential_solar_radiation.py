@@ -174,10 +174,6 @@ class PotentialSolarRadiation:
         n_rows = slope.shape[0]
         n_cols = slope.shape[1]
 
-        # Pre-compute index grids once to avoid repeated allocation and fragmentation
-        dem_data_shape = dem.read(1).shape
-        xv, yv = np.indices(dem_data_shape, dtype=np.int32)
-
         # Create an array with the day of the year (Julian Day)
         day_of_year = np.arange(1, 367)
 
@@ -194,9 +190,6 @@ class PotentialSolarRadiation:
 
         # Time intervals (360°/24h = 15° per hour, divided by the # of steps / hour)
         time_interval = (15 / steps_per_hour) * TO_RAD
-
-        # Create array for the daily potential radiation
-        daily_radiation = np.full((len(day_of_year), n_rows, n_cols), np.nan)
 
         # Terms that do not change with the sun position, computed once.
         incidence_terms = self._incidence_terms(slope, aspect)
@@ -232,6 +225,12 @@ class PotentialSolarRadiation:
                 n_threads,
             )
         else:
+            # Only the numpy path fills a preallocated array (the compiled
+            # kernel returns its own): allocating it for both doubled the peak
+            # memory, days x cells x 8 bytes, of large catchments.
+            daily_radiation = np.full((len(day_of_year), n_rows, n_cols), np.nan)
+            # Index grids computed once to avoid repeated allocation.
+            xv, yv = np.indices(dem.read(1).shape, dtype=np.int32)
             self._numpy_daily_radiation(
                 daily_radiation,
                 day_sun_positions,
@@ -251,8 +250,7 @@ class PotentialSolarRadiation:
 
         # Mean annual potential radiation
 
-        mean_annual_radiation = np.full((n_rows, n_cols), np.nan)
-        mean_annual_radiation[:, :] = np.nanmean(daily_radiation, axis=0)
+        mean_annual_radiation = self._nanmean_over_days(daily_radiation)
         self.upscale_and_save_mean_annual_radiation_rasters(
             mean_annual_radiation, dem, output_path
         )
@@ -281,6 +279,25 @@ class PotentialSolarRadiation:
             for name in payload_names:
                 shutil.copy2(Path(output_path) / name, payload_dir / name)
             logger.info(f"Saved potential radiation cache to {payload_dir}")
+
+    @staticmethod
+    def _nanmean_over_days(daily_radiation: np.ndarray) -> np.ndarray:
+        """
+        The mean over the days (first axis), ignoring NaNs, day by day.
+
+        Same result as ``np.nanmean(daily_radiation, axis=0)`` (NaN where every
+        day is NaN, without the warning), but without its full-size temporary
+        copy of the array.
+        """
+        total = np.zeros(daily_radiation.shape[1:])
+        count = np.zeros(daily_radiation.shape[1:], dtype=np.int32)
+        for day in daily_radiation:
+            valid = ~np.isnan(day)
+            total[valid] += day[valid]
+            count += valid
+        mean = np.full(total.shape, np.nan)
+        np.divide(total, count, out=mean, where=count > 0)
+        return mean
 
     @staticmethod
     def _use_compiled_kernel(implementation: str) -> bool:

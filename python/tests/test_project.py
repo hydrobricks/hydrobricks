@@ -186,6 +186,18 @@ def test_period_not_covered_by_forcing(tmp_path):
     assert "not covered by the forcing data" in str(excinfo.value)
 
 
+def test_period_bound_not_a_date(tmp_path):
+    """A 'nan' bound is reported when loading, not at the calibration."""
+    config = minimal_config(tmp_path)
+    config["periods"] = {
+        "simulation": ["1981-01-01", "2020-12-31"],
+        "calibration": ["nan", "2015-09-30"],
+    }
+    with pytest.raises(hb.ConfigurationError) as excinfo:
+        hb.load_project(config, base_dir=SITTER_DIR)
+    assert "not a date" in str(excinfo.value)
+
+
 def test_run_lists_undefined_parameters(tmp_path):
     config = minimal_config(tmp_path)
     del config["parameters"]

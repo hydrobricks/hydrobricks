@@ -23,6 +23,15 @@ def test_period_invalid_order_raises():
         Period("1990-01-01", "1981-01-01")
 
 
+@pytest.mark.parametrize("bound", ["nan", "NaT", None, float("nan")])
+def test_period_bound_not_a_date_raises(bound):
+    # pd.Timestamp reads these as NaT, which would only fail at the first use.
+    with pytest.raises(ConfigurationError, match="not a date"):
+        Period(bound, "2015-09-30")
+    with pytest.raises(ConfigurationError, match="not a date"):
+        Period("1985-10-01", bound)
+
+
 def test_period_coerce_from_tuple_and_period():
     period = Period.coerce(("1981-01-01", "1990-12-31"), "calibration")
     assert period.name == "calibration"

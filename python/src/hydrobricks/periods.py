@@ -50,6 +50,16 @@ class Period:
         self.start = pd.Timestamp(start)
         self.end = pd.Timestamp(end)
         self.name = name
+        # pd.Timestamp reads 'nan', 'NaT' and None as NaT, which compares as
+        # False with everything: it would only fail later, at the first use.
+        for bound, original in (("start", start), ("end", end)):
+            if pd.isna(getattr(self, bound)):
+                raise ConfigurationError(
+                    f"The period {bound} is not a date (got {original!r}).",
+                    item_name=name or "period",
+                    item_value=original,
+                    reason="Invalid period bounds",
+                )
         if self.start > self.end:
             raise ConfigurationError(
                 f"The period start ({self.start.date()}) is after its end "

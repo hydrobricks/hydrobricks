@@ -31,7 +31,15 @@ from hydrobricks._exceptions import (
     DependencyError,
     ModelError,
 )
-from hydrobricks._optional import HAS_RASTERIO, HAS_XARRAY, rasterio, rxr, xr
+from hydrobricks._optional import (
+    HAS_NETCDF,
+    HAS_RASTERIO,
+    HAS_XARRAY,
+    Dataset,
+    rasterio,
+    rxr,
+    xr,
+)
 from hydrobricks.time_series import _available_cpus
 
 logger = logging.getLogger(__name__)
@@ -1156,6 +1164,13 @@ class PotentialSolarRadiation:
                 operation="PotentialSolarRadiation.save_potential_radiation_netcdf",
                 install_command="pip install xarray",
             )
+        if not HAS_NETCDF:
+            raise DependencyError(
+                "netCDF4 is required to save potential solar radiation data.",
+                package_name="netCDF4",
+                operation="PotentialSolarRadiation.save_potential_radiation_netcdf",
+                install_command="pip install netCDF4",
+            )
 
         # Build the full index grid independent of cell values: relying on
         # np.where(masked_dem_data) would drop any valid cell with elevation 0
@@ -1165,11 +1180,14 @@ class PotentialSolarRadiation:
         xs = np.array(xs).reshape(masked_dem_data.shape)[0, :]
         ys = np.array(ys).reshape(masked_dem_data.shape)[:, 0]
 
+        # The file is created with the first day only and filled day by day
+        # below: converting the whole array to float32 at once would need half its
+        # size again in memory (3 GB on a 20 m DEM of a few hundred km2).
         ds = xr.DataArray(
-            radiation,
+            radiation[:1].astype(np.float32),
             name="radiation",
             dims=["day_of_year", "y", "x"],
-            coords={"x": xs, "y": ys, "day_of_year": day_of_year},
+            coords={"x": xs, "y": ys, "day_of_year": day_of_year[:1]},
         )
         ds.attrs["units"] = "W m-2"
         ds.attrs["long_name"] = "daily mean potential clear-sky direct radiation"
@@ -1191,9 +1209,26 @@ class PotentialSolarRadiation:
         # float32 (7 significant digits, ample for W m-2) and zlib compression:
         # about 4.7 times smaller than raw float64, which reached several GB
         # per catchment on a 20 m DEM.
-        encoding = {"radiation": {"dtype": "float32", "zlib": True, "complevel": 4}}
+        # One chunk per day, as the days are written and read.
+        encoding = {
+            "radiation": {
+                "dtype": "float32",
+                "zlib": True,
+                "complevel": 4,
+                "chunksizes": (1, *radiation.shape[1:]),
+            }
+        }
         try:
-            ds.to_netcdf(full_path, encoding=encoding)
+            ds.to_netcdf(
+                full_path,
+                encoding=encoding,
+                engine="netcdf4",
+                unlimited_dims=["day_of_year"],
+            )
+            with Dataset(full_path, "a") as nc:
+                for i in range(1, radiation.shape[0]):
+                    nc["radiation"][i] = radiation[i].astype(np.float32)
+                    nc["day_of_year"][i] = day_of_year[i]
             logger.info("File successfully written.")
         except OSError as e:
             logger.error(

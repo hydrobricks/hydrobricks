@@ -157,6 +157,11 @@ class Parameter:
         """Whether the parameter relates to the forcing data, not the model."""
         return self.component == "data"
 
+    @property
+    def is_auxiliary(self) -> bool:
+        """Whether the parameter only drives others (a link factor), not the model."""
+        return self.component == "auxiliary"
+
 
 # -----------------------------------------------------------------------------
 # Channel routing between the subbasins of a river network (component 'channel').
@@ -1450,8 +1455,12 @@ class ParameterSet:
         self.constraints: list[list[str]] = []
         self._allow_changing: list[str] = []
         #: Parameters that follow another one, as {dependent: (driver, factor)}:
-        #: the dependent always takes the driver's value times the factor.
-        self._links: dict[str, tuple[str, float]] = {}
+        #: the dependent always takes the driver's value times the factor, a
+        #: constant or the value of another parameter (by name).
+        self._links: dict[str, tuple[str, float | str]] = {}
+        #: The dependents whose out-of-range values reject the parameter set
+        #: (see link_parameter's out_of_range) instead of being an error.
+        self._rejecting_links: set[str] = set()
         # Monthly-varying parameters: position -> 12 monthly values (Jan..Dec).
         # The scalar 'value' still holds the annual mean as a baseline.
         self._monthly_values: dict[int, list[float]] = {}
@@ -1562,7 +1571,13 @@ class ParameterSet:
             self._get_parameter_index(dependent) == index for dependent in self._links
         )
 
-    def link_parameter(self, dependent: str, driver: str, factor: float = 1.0) -> None:
+    def link_parameter(
+        self,
+        dependent: str,
+        driver: str,
+        factor: float | str = 1.0,
+        out_of_range: str = "error",
+    ) -> None:
         """Make one parameter always take the value of another (times a factor).
 
         Used to collapse two parameters into one degree of freedom - for example
@@ -1573,6 +1588,16 @@ class ParameterSet:
         it is excluded from the calibrated vector and updated whenever values are
         set.
 
+        The factor can also be another parameter, which is then calibrated in the
+        dependent's place: the dependent keeps a fixed relation to the driver
+        without being tied to it. For example, a snow correction factor at least
+        as large as the rain one, with every draw of a calibration valid::
+
+            parameter_set.add_auxiliary_parameter("snow_rain_ratio", 1.1, 1.0, 1.5)
+            parameter_set.link_parameter(
+                "snow_corr_factor", "rain_corr_factor", factor="snow_rain_ratio"
+            )
+
         Parameters
         ----------
         dependent
@@ -1581,8 +1606,26 @@ class ParameterSet:
             The parameter it follows.
         factor
             The dependent takes the driver's value multiplied by this factor
-            (default 1: the same value). Must be strictly positive.
+            (default 1: the same value): a strictly positive constant, or the name
+            of a parameter with a strictly positive range (typically one added
+            with :meth:`add_auxiliary_parameter`).
+        out_of_range
+            What a value of the dependent outside its range means. 'error'
+            (default): the ranges must be such that it cannot happen, which is
+            checked here. 'reject': the ranges only need to overlap, and a set
+            whose dependent falls outside its range is rejected by the
+            calibration like one breaking a constraint (no model run), e.g. a
+            snow correction factor capped at 1.5 while the rain factor (up to 1.3)
+            times the ratio (up to 1.5) could exceed it. Setting such values with
+            a range check (``set_values``) raises.
         """
+        if out_of_range not in ("error", "reject"):
+            raise ConfigurationError(
+                f"out_of_range must be 'error' or 'reject' (got {out_of_range!r}).",
+                item_name=dependent,
+                item_value=out_of_range,
+                reason="Invalid link option",
+            )
         dependent_index = self._get_parameter_index(dependent)
         driver_index = self._get_parameter_index(driver)
         if dependent_index == driver_index:
@@ -1598,14 +1641,21 @@ class ParameterSet:
                 item_name=driver,
                 reason="Chained link",
             )
-        if not np.isfinite(factor) or factor <= 0:
-            raise ConfigurationError(
-                f"The factor linking '{dependent}' to '{driver}' must be strictly "
-                f"positive (got {factor}).",
-                item_name=dependent,
-                item_value=factor,
-                reason="Invalid link factor",
-            )
+        if isinstance(factor, str):
+            factor_range = self._check_factor_parameter(dependent, driver, factor)
+            scaled = f" times '{factor}'"
+        else:
+            if not np.isfinite(factor) or factor <= 0:
+                raise ConfigurationError(
+                    f"The factor linking '{dependent}' to '{driver}' must be "
+                    f"strictly positive (got {factor}).",
+                    item_name=dependent,
+                    item_value=factor,
+                    reason="Invalid link factor",
+                )
+            factor = float(factor)
+            factor_range = (factor, factor)
+            scaled = "" if factor == 1 else f" times {factor:g}"
         # Every value the driver can take must suit the dependent too: otherwise
         # setting the driver fails part-way through a calibration, on the first
         # value the dependent cannot take.
@@ -1618,26 +1668,73 @@ class ParameterSet:
             dependent_param.max,
         ]
         # List-valued ranges are not compared (no list parameter is linked).
-        if all(_is_scalar_bound(b) for b in bounds) and (
-            driver_param.min * factor < dependent_param.min
-            or driver_param.max * factor > dependent_param.max
-        ):
-            scaled = "" if factor == 1 else f" times {factor:g}"
-            raise ConfigurationError(
-                f"'{dependent}' cannot follow '{driver}'{scaled}: the range of "
-                f"'{driver}'{scaled} [{driver_param.min * factor:g}, "
-                f"{driver_param.max * factor:g}] is not within that of "
-                f"'{dependent}' [{dependent_param.min:g}, "
-                f"{dependent_param.max:g}]. Narrow the range of '{driver}' (e.g. "
-                "in the 'parameters' section of the project file) to the values "
-                "both can take.",
-                item_name=dependent,
-                reason="Incompatible ranges",
-            )
+        if all(_is_scalar_bound(b) for b in bounds):
+            # The factor is positive: the extremes are among the corner products.
+            products = [
+                d * f
+                for d in (driver_param.min, driver_param.max)
+                for f in factor_range
+            ]
+            low, high = min(products), max(products)
+            if out_of_range == "reject":
+                outside = high < dependent_param.min or low > dependent_param.max
+            else:
+                outside = low < dependent_param.min or high > dependent_param.max
+            if outside:
+                raise ConfigurationError(
+                    f"'{dependent}' cannot follow '{driver}'{scaled}: the range of "
+                    f"'{driver}'{scaled} [{low:g}, {high:g}] is not within that of "
+                    f"'{dependent}' [{dependent_param.min:g}, "
+                    f"{dependent_param.max:g}]. Narrow the range of '{driver}' "
+                    "(or of the factor), e.g. in the 'parameters' section of the "
+                    "project file, to the values both can take.",
+                    item_name=dependent,
+                    reason="Incompatible ranges",
+                )
         # Replace any earlier link of the same parameter, whatever alias it used.
         self._remove_link(dependent_index)
-        self._links[dependent] = (driver, float(factor))
-        self._apply_links()
+        self._links[dependent] = (driver, factor)
+        if out_of_range == "reject":
+            self._rejecting_links.add(dependent)
+        self._apply_links(check_range=out_of_range == "error")
+
+    def _check_factor_parameter(
+        self, dependent: str, driver: str, factor: str
+    ) -> tuple[float, float]:
+        """Check a parameter used as a link factor; return its range."""
+        factor_index = self._get_parameter_index(factor)
+        if factor_index in (
+            self._get_parameter_index(dependent),
+            self._get_parameter_index(driver),
+        ):
+            raise ConfigurationError(
+                f"The factor linking '{dependent}' to '{driver}' cannot be one of "
+                "the two parameters.",
+                item_name=factor,
+                reason="Self-referencing link",
+            )
+        if self._is_linked(factor):
+            raise ConfigurationError(
+                f"The factor '{factor}' follows another parameter; chained links "
+                "are not supported.",
+                item_name=factor,
+                reason="Chained link",
+            )
+        param = self._parameters[factor_index]
+        if not (_is_scalar_bound(param.min) and _is_scalar_bound(param.max)):
+            raise ConfigurationError(
+                f"The factor '{factor}' needs a scalar range (min and max).",
+                item_name=factor,
+                reason="Invalid link factor",
+            )
+        if param.min <= 0:
+            raise ConfigurationError(
+                f"The factor '{factor}' must have a strictly positive range "
+                f"(got [{param.min:g}, {param.max:g}]).",
+                item_name=factor,
+                reason="Invalid link factor",
+            )
+        return float(param.min), float(param.max)
 
     def unlink_parameter(self, dependent: str) -> None:
         """Make a parameter that follows another one free again.
@@ -1652,8 +1749,10 @@ class ParameterSet:
         """
         self._remove_link(self._get_parameter_index(dependent))
 
-    def get_link(self, name: str) -> tuple[str, float] | None:
+    def get_link(self, name: str) -> tuple[str, float | str] | None:
         """The parameter this one follows, and the factor, or None if it is free.
+
+        The factor is a constant, or the name of the parameter giving it.
 
         Parameters
         ----------
@@ -1662,7 +1761,7 @@ class ParameterSet:
 
         Returns
         -------
-        tuple[str, float] | None
+        tuple[str, float | str] | None
             ``(driver, factor)`` if the parameter follows another one, else None.
         """
         index = self._get_parameter_index(name)
@@ -1676,11 +1775,21 @@ class ParameterSet:
         for key in list(self._links):
             if self._get_parameter_index(key) == dependent_index:
                 del self._links[key]
+                self._rejecting_links.discard(key)
 
-    def _apply_links(self) -> None:
-        """Set each linked parameter to its driver's value times the factor."""
+    def _apply_links(self, check_range: bool = True) -> None:
+        """Set each linked parameter to its driver's value times the factor.
+
+        A dependent outside its range is an error, except for the links that
+        reject the set (``out_of_range='reject'``) when ``check_range`` is False:
+        the value is kept, and :meth:`range_satisfied` reports the set.
+        """
         for dependent, (driver, factor) in self._links.items():
             value = self.get(driver)
+            if isinstance(factor, str):
+                factor = self.get(factor)
+                if factor is None:
+                    continue
             if value is None:
                 continue
             if factor != 1:
@@ -1691,7 +1800,8 @@ class ParameterSet:
             index = self._get_parameter_index(dependent)
             # The two may not share a range; a driver value the dependent cannot
             # take is a configuration error, not something to silently clip.
-            self._check_value_range(index, dependent, value, allow_adapt=False)
+            if check_range or dependent not in self._rejecting_links:
+                self._check_value_range(index, dependent, value, allow_adapt=False)
             self._parameters[index].value = value
 
     def define_parameter(
@@ -2147,7 +2257,7 @@ class ParameterSet:
 
         # A linked parameter follows its driver on every assignment, so the
         # constraint and range checks that follow see the value the model runs.
-        self._apply_links()
+        self._apply_links(check_range=check_range)
 
         if self._links:
             self._warn_overridden_links(values)
@@ -2162,7 +2272,12 @@ class ParameterSet:
             if kept is None or np.isclose(kept, given, rtol=1e-4, atol=0):
                 continue
             driver, factor = link
-            relation = f"'{driver}'" if factor == 1 else f"'{driver}' x {factor:g}"
+            if isinstance(factor, str):
+                relation = f"'{driver}' x '{factor}'"
+            elif factor == 1:
+                relation = f"'{driver}'"
+            else:
+                relation = f"'{driver}' x {factor:g}"
             logger.warning(
                 "The value %g given to '%s' is ignored: it follows %s (now %g). "
                 "Use unlink_parameter('%s') to set it freely.",
@@ -2554,7 +2669,11 @@ class ParameterSet:
         list[Parameter]
             The model parameters, in definition order.
         """
-        return [param for param in self._parameters if not param.is_data]
+        return [
+            param
+            for param in self._parameters
+            if not param.is_data and not param.is_auxiliary
+        ]
 
     def add_data_parameter(
         self,
@@ -2595,6 +2714,53 @@ class ParameterSet:
                 min=min_val,
                 max=max_val,
                 default=_copy_value(value),
+                mandatory=False,
+            )
+        )
+
+    def add_auxiliary_parameter(
+        self,
+        name: str,
+        value: float | None = None,
+        min_val: float | None = None,
+        max_val: float | None = None,
+        unit: str | None = None,
+    ) -> None:
+        """
+        Add a parameter that drives others without entering the model.
+
+        Its use is as the factor of a link (see :meth:`link_parameter`): it is
+        calibrated like any other parameter, but it is neither passed to the model
+        nor applied to the forcing.
+
+        Parameters
+        ----------
+        name
+            The name of the parameter.
+        value
+            The parameter value.
+        min_val
+            Minimum value allowed for the parameter.
+        max_val
+            Maximum value allowed for the parameter.
+        unit
+            The unit of the parameter.
+        """
+        aliases = [name]
+
+        self._check_aliases_uniqueness(aliases)
+        self._check_min_max_consistency(min_val, max_val)
+
+        self._add(
+            Parameter(
+                component="auxiliary",
+                name=name,
+                unit=unit,
+                aliases=aliases,
+                value=value,
+                min=min_val,
+                max=max_val,
+                default=value,
                 mandatory=False,
             )
         )

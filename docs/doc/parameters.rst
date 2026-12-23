@@ -142,6 +142,55 @@ by the linked value, and a warning is logged; call ``unlink_parameter()`` first 
 set it independently. Some models define links by default, such as
 PREVAH-UniBE's ``k_gw3 = k_gw1 / 9``.
 
+The factor can also be a parameter, calibrated in the dependent's place. The
+dependent then keeps a fixed relation to the driver without being tied to it: a
+snow correction factor at least as large as the rain one (gauges catch less snow
+than rain), for example, with every parameter set drawn by the calibration
+valid, where a constraint (``define_constraint``) would reject part of them. A
+parameter that only drives a link, and does not enter the model, is added with
+``add_auxiliary_parameter()``:
+
+.. code-block:: python
+
+   parameters.add_auxiliary_parameter('snow_rain_ratio', 1.1, 1.0, 1.5)
+   parameters.link_parameter('snow_corr_factor', 'rain_corr_factor',
+                             factor='snow_rain_ratio')
+   parameters.allow_changing = ['rain_corr_factor', 'snow_rain_ratio', ...]
+
+The range of the driver times that of the factor must lie within the dependent's
+range. In a project file, ``calibration.link`` takes the driver and the factor;
+a factor the model does not know is such a parameter, whose value and range go
+in the ``parameters`` section:
+
+.. code-block:: yaml
+
+   parameters:
+     rain_corr_factor: {value: 1.0, min: 0.7, max: 1.3}
+     snow_corr_factor: {value: 1.1, min: 0.5, max: 2.0}
+     snow_rain_ratio: {value: 1.1, min: 1.0, max: 1.5}
+   calibration:
+     parameters: [..., rain_corr_factor, snow_rain_ratio]
+     link:
+       snow_corr_factor: {driver: rain_corr_factor, factor: snow_rain_ratio}
+
+By default, every value the driver times the factor can take must lie within the
+dependent's range. To keep a narrower range for the dependent, such as a snow
+correction factor capped at 1.5 while the rain factor (up to 1.3) times the
+ratio (up to 1.5) could reach 1.95, let the link reject the sets above it
+(``out_of_range='reject'`` in ``link_parameter()``, ``out_of_range: reject`` in
+the link of a project file). The calibration then skips them, as it does the
+sets breaking a constraint (without a model run); the ranges only need to
+overlap.
+
+.. code-block:: yaml
+
+   parameters:
+     snow_corr_factor: {value: 1.1, min: 0.5, max: 1.5}
+   calibration:
+     link:
+       snow_corr_factor:
+         {driver: rain_corr_factor, factor: snow_rain_ratio, out_of_range: reject}
+
 
 Parameter ranges
 -----------------

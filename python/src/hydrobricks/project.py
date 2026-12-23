@@ -2277,7 +2277,20 @@ def _validate_calibration_link(section: dict, errors: list[str]) -> dict:
 
     A mapping {dependent: driver}: the dependent always takes the driver's value
     and is dropped from the calibrated vector, so the pair costs one dimension
-    instead of two.
+    instead of two. The driver can also be a mapping {driver, factor}: the
+    dependent then takes the driver's value times the factor, a number or the
+    name of a parameter. A name the model does not know defines a new parameter,
+    which only drives the link (its value and range go in the 'parameters'
+    section, and it is calibrated when listed in 'calibration.parameters'), e.g.
+    a snow correction at least as large as the rain one:
+
+        link: {snow_corr_factor: {driver: rain_corr_factor, factor: snow_rain_ratio}}
+
+    With ``out_of_range: reject``, the dependent's range may be narrower than the
+    products can reach: a set whose dependent falls outside is rejected by the
+    calibration (e.g. that snow factor capped at 1.5).
+
+    Returns {dependent: (driver, factor, out_of_range)}.
     """
     spec = section.get("link")
     if spec is None:
@@ -2290,11 +2303,37 @@ def _validate_calibration_link(section: dict, errors: list[str]) -> dict:
         )
         return {}
     out = {}
-    for dependent, driver in spec.items():
+    for dependent, target in spec.items():
+        if isinstance(target, dict):
+            _check_keys(
+                target,
+                {"driver", "factor", "out_of_range"},
+                f"{where}.{dependent}",
+                errors,
+            )
+            driver = target.get("driver")
+            factor = target.get("factor", 1.0)
+            out_of_range = target.get("out_of_range", "error")
+        else:
+            driver, factor, out_of_range = target, 1.0, "error"
+        if out_of_range not in ("error", "reject"):
+            errors.append(
+                f"{where}.{dependent}.out_of_range: expected 'error' or 'reject', "
+                f"got {out_of_range!r}."
+            )
+            continue
         if not isinstance(dependent, str) or not isinstance(driver, str):
             errors.append(f"{where}: the parameter names must be strings.")
             continue
-        out[str(dependent)] = str(driver)
+        if isinstance(factor, bool) or not isinstance(factor, (int, float, str)):
+            errors.append(
+                f"{where}.{dependent}.factor: expected a number or a parameter "
+                f"name, got {factor!r}."
+            )
+            continue
+        if not isinstance(factor, str):
+            factor = float(factor)
+        out[str(dependent)] = (str(driver), factor, out_of_range)
     return out
 
 
@@ -3546,11 +3585,29 @@ def _build_project(
         parameter_set.add_data_parameter(
             name, spec["value"], min_val=spec["min"], max_val=spec["max"]
         )
-    _check_parameter_names(parameter_set, cfg["parameters"], errors)
     calibration = cfg["calibration"]
     link = calibration.get("link") if calibration is not None else None
+    for dependent, (_, factor, _) in (link or {}).items():
+        # A factor the model does not know is a parameter of its own, which only
+        # drives the link: defined first, so the 'parameters' section can set it.
+        if isinstance(factor, str) and not parameter_set.has(factor):
+            if factor not in cfg["parameter_ranges"]:
+                errors.append(
+                    f"calibration.link.{dependent}.factor: '{factor}' is not a "
+                    "parameter of the model; define its value and range in the "
+                    f"'parameters' section, e.g. {factor}: "
+                    "{value: 1.1, min: 1.0, max: 1.5}."
+                )
+                continue
+            parameter_set.add_auxiliary_parameter(factor)
+    _check_parameter_names(parameter_set, cfg["parameters"], errors)
     if link:
-        names = [n for pair in link.items() for n in pair]
+        names = [
+            name
+            for dependent, (driver, factor, _) in link.items()
+            for name in (dependent, driver, factor)
+            if isinstance(name, str)
+        ]
         _check_parameter_names(parameter_set, names, errors, section="calibration.link")
     scales = calibration.get("scale") if calibration is not None else None
     if scales:
@@ -3586,8 +3643,8 @@ def _build_project(
         # Applied on the parameter set itself, so the fresh build that
         # Project.calibrate() makes from the same config inherits it too; and after
         # the range overrides, which the link checks the two ranges against.
-        for dependent, driver in link.items():
-            parameter_set.link_parameter(dependent, driver)
+        for dependent, (driver, factor, out_of_range) in link.items():
+            parameter_set.link_parameter(dependent, driver, factor, out_of_range)
     if cfg["prevah"] is not None:
         # After the values of the file: the tables bind the capacities and albedos
         # to monthly (and per unit) values, replacing a constant given there.

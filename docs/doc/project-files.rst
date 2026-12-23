@@ -124,6 +124,10 @@ An annotated example
      # scale: {A: linear}      # optional: sample a parameter on another scale
                                # (default: log for wide positive ranges, see
                                # Parameters > Sampling scales)
+     # link: {snow_corr_factor: rain_corr_factor}
+                               # optional: a parameter that follows another one,
+                               # or {driver: ..., factor: ...} (see Parameters >
+                               # Linked parameters)
 
 Relative paths are resolved from the directory containing the project file.
 Two example project files are available in the

@@ -952,6 +952,95 @@ def test_relinking_replaces_previous_link():
     assert parameter_set.get("k_b") == pytest.approx(0.2)
 
 
+def _ratio_parameter_set(ratio_range=(1.0, 1.5)):
+    parameter_set = _two_parameter_set(dep_range=(0.0, 2.0), drv_range=(0.5, 1.2))
+    parameter_set.add_auxiliary_parameter("ratio", 1.2, *ratio_range)
+    return parameter_set
+
+
+def test_link_parameter_with_parameter_factor():
+    parameter_set = _ratio_parameter_set()
+    parameter_set.link_parameter("k_b", "k_a", factor="ratio")
+    parameter_set.set_values({"k_a": 0.8, "ratio": 1.25})
+    assert parameter_set.get("k_b") == pytest.approx(1.0)
+    assert parameter_set.get_link("k_b") == ("k_a", "ratio")
+    # The factor is calibrated in the dependent's place.
+    parameter_set.allow_changing = ["k_a", "ratio"]
+    with pytest.raises(hb.ConfigurationError):
+        parameter_set.allow_changing = ["k_b"]
+
+
+def test_auxiliary_parameter_is_not_a_model_parameter():
+    parameter_set = _ratio_parameter_set()
+    names = [param.name for param in parameter_set.get_model_parameters()]
+    assert "ratio" not in names
+    assert not parameter_set.is_for_forcing("ratio")
+    assert parameter_set.get_parameter("ratio").is_auxiliary
+
+
+def test_link_parameter_factor_range_is_checked():
+    # k_a up to 1.2 times a ratio up to 2 reaches 2.4, above k_b's 2.
+    parameter_set = _ratio_parameter_set(ratio_range=(1.0, 2.0))
+    with pytest.raises(hb.ConfigurationError, match="not within"):
+        parameter_set.link_parameter("k_b", "k_a", factor="ratio")
+
+
+@pytest.mark.parametrize("ratio_range", [(0.0, 1.5), (-1.0, 1.0)])
+def test_link_parameter_factor_needs_positive_range(ratio_range):
+    parameter_set = _ratio_parameter_set(ratio_range=ratio_range)
+    with pytest.raises(hb.ConfigurationError, match="strictly positive"):
+        parameter_set.link_parameter("k_b", "k_a", factor="ratio")
+
+
+def test_link_parameter_factor_cannot_be_linked_pair():
+    parameter_set = _ratio_parameter_set()
+    with pytest.raises(hb.ConfigurationError):
+        parameter_set.link_parameter("k_b", "k_a", factor="k_a")
+
+
+def test_rejecting_link_allows_a_narrower_dependent_range():
+    # k_a up to 1.2 times a ratio up to 1.5 reaches 1.8, above k_b's 1.5.
+    parameter_set = _ratio_parameter_set()
+    parameter_set.change_range("k_b", 0.0, 1.5)
+    with pytest.raises(hb.ConfigurationError, match="not within"):
+        parameter_set.link_parameter("k_b", "k_a", factor="ratio")
+    parameter_set.link_parameter("k_b", "k_a", factor="ratio", out_of_range="reject")
+    # Within range: accepted.
+    parameter_set.set_values({"k_a": 1.0, "ratio": 1.4})
+    assert parameter_set.range_satisfied()
+    # Outside: kept for the calibration to reject the set ...
+    parameter_set.set_values({"k_a": 1.2, "ratio": 1.4}, check_range=False)
+    assert parameter_set.get("k_b") == pytest.approx(1.68)
+    assert not parameter_set.range_satisfied()
+    # ... and refused when the values are checked.
+    with pytest.raises(hb.ConfigurationError):
+        parameter_set.set_values({"k_a": 1.2, "ratio": 1.4})
+
+
+def test_rejecting_link_needs_overlapping_ranges():
+    parameter_set = _ratio_parameter_set()
+    parameter_set.change_range("k_b", 0.0, 0.4)  # below k_a x ratio >= 0.5
+    with pytest.raises(hb.ConfigurationError, match="not within"):
+        parameter_set.link_parameter(
+            "k_b", "k_a", factor="ratio", out_of_range="reject"
+        )
+
+
+def test_link_out_of_range_option_is_checked():
+    parameter_set = _ratio_parameter_set()
+    with pytest.raises(hb.ConfigurationError):
+        parameter_set.link_parameter("k_b", "k_a", factor="ratio", out_of_range="x")
+
+
+def test_linked_parameter_with_parameter_factor_warns(caplog):
+    parameter_set = _ratio_parameter_set()
+    parameter_set.link_parameter("k_b", "k_a", factor="ratio")
+    with caplog.at_level("WARNING", logger="hydrobricks.parameters"):
+        parameter_set.set_values({"k_a": 0.8, "ratio": 1.0, "k_b": 1.9})
+    assert parameter_set.get("k_b") == pytest.approx(0.8)
+    assert "'k_a' x 'ratio'" in caplog.text
+
+
 # --------------------------------------------------------------------------- #
 # Sampling scales
 # --------------------------------------------------------------------------- #

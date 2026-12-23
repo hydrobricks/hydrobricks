@@ -1912,6 +1912,71 @@ def test_calibration_link_shares_one_value(tmp_path):
     assert 0.8 <= snow <= 1.3
 
 
+def test_calibration_link_with_calibrated_ratio(tmp_path):
+    """A factor named in the link is a parameter of its own, calibrated."""
+    config = calibration_config(tmp_path)
+    config["calibration"]["parameters"] = ["a_snow", "rain_corr_factor", "ratio"]
+    config["calibration"]["link"] = {
+        "snow_corr_factor": {"driver": "rain_corr_factor", "factor": "ratio"}
+    }
+    config["parameters"]["rain_corr_factor"] = {"value": 1.0, "min": 0.7, "max": 1.0}
+    config["parameters"]["ratio"] = {"value": 1.2, "min": 1.0, "max": 1.5}
+    project = hb.load_project(config, base_dir=SITTER_DIR)
+    assert project.parameters.get("snow_corr_factor") == pytest.approx(1.2)
+    project.calibrate()
+
+    rain = project.parameters.get("rain_corr_factor")
+    snow = project.parameters.get("snow_corr_factor")
+    ratio = project.parameters.get("ratio")
+    assert 1.0 <= ratio <= 1.5
+    assert snow == pytest.approx(rain * ratio)
+    assert snow >= rain
+
+
+def test_calibration_link_rejects_sets_above_the_cap(tmp_path):
+    """With out_of_range: reject, the snow factor stays within its narrower range."""
+    config = calibration_config(tmp_path)
+    config["calibration"]["algorithm"] = "mc"
+    config["calibration"]["repetitions"] = 30
+    config["calibration"]["parameters"] = ["a_snow", "rain_corr_factor", "ratio"]
+    config["calibration"]["link"] = {
+        "snow_corr_factor": {
+            "driver": "rain_corr_factor",
+            "factor": "ratio",
+            "out_of_range": "reject",
+        }
+    }
+    config["parameters"]["rain_corr_factor"] = {"value": 1.0, "min": 0.7, "max": 1.3}
+    config["parameters"]["snow_corr_factor"] = {"value": 1.1, "min": 0.5, "max": 1.5}
+    config["parameters"]["ratio"] = {"value": 1.1, "min": 1.0, "max": 1.5}
+    project = hb.load_project(config, base_dir=SITTER_DIR)
+    project.calibrate()
+
+    rain = project.parameters.get("rain_corr_factor")
+    snow = project.parameters.get("snow_corr_factor")
+    assert rain <= snow <= 1.5
+    assert snow == pytest.approx(rain * project.parameters.get("ratio"))
+
+
+def test_calibration_link_unknown_factor_needs_range(tmp_path):
+    config = calibration_config(tmp_path)
+    config["calibration"]["link"] = {
+        "snow_corr_factor": {"driver": "rain_corr_factor", "factor": "ratio"}
+    }
+    with pytest.raises(hb.ConfigurationError, match="define its value and range"):
+        hb.load_project(config, base_dir=SITTER_DIR)
+
+
+def test_calibration_link_with_constant_factor(tmp_path):
+    config = calibration_config(tmp_path)
+    config["calibration"]["link"] = {
+        "snow_corr_factor": {"driver": "rain_corr_factor", "factor": 1.1}
+    }
+    config["parameters"]["rain_corr_factor"] = {"value": 1.0, "min": 0.7, "max": 1.3}
+    project = hb.load_project(config, base_dir=SITTER_DIR, setup=False)
+    assert project.parameters.get("snow_corr_factor") == pytest.approx(1.1)
+
+
 def _calibrate_with_rejected_runs(config):
     """Calibrate k_quick from a low range: k_slow < k_quick rejects many sets."""
     config["parameters"]["k_quick"] = {"value": 0.015, "min": 0.001, "max": 0.02}
